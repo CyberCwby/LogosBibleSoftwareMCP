@@ -65,6 +65,15 @@ describe("server smoke test", () => {
     expect((await callTool(client, "get_user_highlights", { limit: -3 })).text).toContain("Found 1 highlights");
   });
 
+  it("rejects a page together with a reference before sending anything", async () => {
+    const both = await callTool(client, "open_resource", { resource_id: "LLS:NAC35", reference: "Hebrews 1:1", page: "81" });
+    expect(both.isError).toBe(true);
+    expect(both.text).toContain("not both");
+    const blank = await callTool(client, "open_resource", { resource_id: "LLS:NAC35", page: "  " });
+    expect(blank.isError).toBe(true);
+    expect(blank.text).toContain("page is empty");
+  });
+
   it("reports optional stores as not present and required ones as missing", async () => {
     const { text } = await callTool(client, "diagnose");
     expect(text).toContain("- **autoComplete**: not present (optional");

@@ -489,6 +489,20 @@ function startsAt(raw: string | undefined, reference: string): boolean {
   }
 }
 
+/**
+ * Whether a raw Logos reference from history.db is the given page. A page
+ * open records `Reference=page.81` / `page.xi` (observed on Logos 55,
+ * Windows), even when the row's subtitle names a Bible verse instead.
+ *
+ * @param raw - The bookmark's Reference value, or the visit's rawReference.
+ * @param page - The page label that was requested, e.g. "81" or "xi".
+ * @returns True when they name the same page, ignoring case and encoding.
+ */
+export function isPageReference(raw: string | null | undefined, page: string): boolean {
+  if (!raw) return false;
+  return storedEquals(raw, `page.${page.trim()}`, true);
+}
+
 // Whether a new row with this bookmark shows that the link opened: the same
 // resource, guide template, or kind of search, or any Factbook entry. The
 // exact location is not required, so a value Logos stores differently can
@@ -517,6 +531,7 @@ function matchesIdentity(b: Bookmark, target: HistoryTarget): boolean {
 function matchesLocation(b: Bookmark, target: HistoryTarget): boolean {
   switch (target.kind) {
     case "resource":
+      if (target.page !== undefined) return isPageReference(b.values.get("Reference"), target.page);
       return !target.reference || startsAt(b.values.get("Reference"), target.reference);
     case "guide": {
       const key = b.values.get("Key");

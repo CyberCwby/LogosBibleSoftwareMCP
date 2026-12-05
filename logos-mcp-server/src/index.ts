@@ -25,6 +25,7 @@ import {
   windowTitlesAvailable,
   windowTitleShows,
   openConfirmationText,
+  pageOpenNote,
 } from "./utils/tool-text.js";
 import { resolveLimit, sanitizeLimit, toJsonText } from "./utils/output.js";
 
@@ -781,20 +782,33 @@ async function main() {
   // ── 15. open_resource ─────────────────────────────────────────────────────
   server.tool(
     "open_resource",
-    "SIDE EFFECT ONLY — opens the Logos UI on screen; returns no data. Open a specific resource (commentary, lexicon, etc.) in Logos, optionally at a Bible passage. Use to show the user a resource, or to position Logos before capture_panel_screenshot. Waits several seconds for Logos to confirm the resource opened and reports what it opened.",
+    "SIDE EFFECT ONLY — opens the Logos UI on screen; returns no data. Open a specific resource (commentary, lexicon, etc.) in Logos, optionally at a Bible passage (reference) or at a printed page (page, e.g. '85' or 'xiv') for a resource that has page numbers (get_resource_references lists 'page'). Use to show the user a resource, or to position Logos before capture_panel_screenshot. Waits several seconds for Logos to confirm the resource opened and reports what it opened; for a page it says whether Logos's history records that page. Page links are verified on Windows only.",
     {
       resource_id: z.string().describe("Resource ID from the library catalog (e.g., 'LLS:CLVNCOMM')"),
       reference: z.string().optional().describe("Bible reference to navigate to within the resource (e.g., 'Romans 12:1')"),
+      page: z.string().optional().describe("Page label to open at, as printed in the book (e.g., '85', 'xiv'); get_panel_locations reports a panel's current page. Not together with reference"),
     },
-    async ({ resource_id, reference }) => {
-      const web = await desktopUnavailable(`resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`, () =>
-        webResourceTarget(resource_id, reference));
+    async ({ resource_id, reference, page }) => {
+      if (reference && page !== undefined) {
+        return err("Give either reference (a Bible passage) or page, not both.");
+      }
+      if (page !== undefined && !page.trim()) return err("page is empty. Pass a page label such as '85' or 'xiv'.");
+      const label = page?.trim();
+      const at = reference ? ` at ${reference}` : label ? ` at page ${label}` : "";
+      const web = await desktopUnavailable(`resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`, () => {
+        const target = webResourceTarget(resource_id, reference);
+        if (!label) return target;
+        // No verified web-app page link exists, so open the resource without it.
+        const skipped = `Page ${label} could not be applied (the web app has no verified page link), so the resource opens at its default position.`;
+        return { ...target, note: target.note ? `${skipped} ${target.note}` : skipped };
+      });
       if (web) return web;
-      const target: HistoryTarget = { kind: "resource", resourceId: resource_id, reference };
-      const opened = await openAndConfirm(target, () => buildResourceUrl(resource_id, reference));
+      const target: HistoryTarget = { kind: "resource", resourceId: resource_id, reference, page: label };
+      const opened = await openAndConfirm(target, () => buildResourceUrl(resource_id, reference, label));
       if (!opened.success) return err(`Failed to open resource: ${opened.error}`);
-      const what = `resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`;
-      return text(openConfirmationText(opened.confirmation, what, "resource"));
+      const what = `resource \`${resource_id}\`${at}`;
+      const pageNote = label ? pageOpenNote(opened.confirmation, label) : "";
+      return text(openConfirmationText(opened.confirmation, what, "resource") + pageNote);
     }
   );
 
@@ -1367,7 +1381,9 @@ async function main() {
             .map((r) => logosRawToHuman(r) ?? r);
           sections.push(`## Bible Coverage\n${coverage.join("; ")}`);
         }
-        sections.push("open_resource, read_resource_at and the passage tools take a Bible reference; this server has no verified link format for the other reference types.");
+        sections.push(refTypes.some((m) => m.type === "page")
+          ? "open_resource opens this resource at a Bible reference (reference) or at a printed page (page, e.g. '85' or 'xiv'); read_resource_at and the passage tools take a Bible reference. This server has no verified link format for the other reference types."
+          : "open_resource, read_resource_at and the passage tools take a Bible reference; open_resource also takes a page for resources indexed by page, which this one is not. This server has no verified link format for the other reference types.");
         return text(sections.join("\n\n"));
       } catch (e) {
         return err(`Library catalog error: ${e instanceof Error ? e.message : String(e)}`);
