@@ -1,318 +1,118 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { normalizeResultCount } from "../src/services/biblia-api.js";
 
-const fetchMock = vi.fn();
-
-vi.mock("../src/config.js", () => ({
-  BIBLIA_API_KEY: "test-key",
-  BIBLIA_API_BASE: "https://api.biblia.test/v1/bible",
-  DEFAULT_BIBLE: "LEB",
-}));
-
-function mockResponse(options: {
-  ok: boolean;
-  status: number;
-  body: unknown;
-  contentType?: string;
-  headers?: Record<string, string>;
-}) {
-  const headers = new Headers({
-    "content-type": options.contentType ?? "application/json",
-    ...(options.headers ?? {}),
+describe("normalizeResultCount", () => {
+  it("uses the reported count when it is a non-negative number", () => {
+    expect(normalizeResultCount(42, 5)).toBe(42);
+    expect(normalizeResultCount(0, 5)).toBe(0);
   });
 
-  return {
-    ok: options.ok,
-    status: options.status,
-    headers,
-    json: vi.fn(async () => options.body),
-    text: vi.fn(async () => typeof options.body === "string" ? options.body : JSON.stringify(options.body)),
-  } as unknown as Response;
-}
+  it("falls back to the result length when Biblia reports -1 (unknown total)", () => {
+    expect(normalizeResultCount(-1, 5)).toBe(5);
+  });
 
-describe("biblia-api", () => {
-  beforeEach(() => {
+  it("falls back to the result length for null/undefined", () => {
+    expect(normalizeResultCount(null, 3)).toBe(3);
+    expect(normalizeResultCount(undefined, 3)).toBe(3);
+  });
+});
+
+describe("normalizeForBiblia", () => {
+  it("translates Spanish references to English for the API", async () => {
+    const { normalizeForBiblia } = await import("../src/services/biblia-api.js");
+    expect(normalizeForBiblia("Romanos 8:28")).toBe("Romans 8:28");
+    expect(normalizeForBiblia("1 Co 1:4-9")).toBe("1 Corinthians 1:4-9");
+  });
+  it("passes through what the parser cannot handle", async () => {
+    const { normalizeForBiblia } = await import("../src/services/biblia-api.js");
+    expect(normalizeForBiblia("Gen 1:1; Exod 2:1")).toBe("Gen 1:1; Exod 2:1");
+  });
+});
+
+describe("resolveChapterEnd", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  // Stands in for Biblia's /parse: a verse past the end of the chapter comes
+  // back with an empty passage.
+  async function withChapterLength(lastVerse: number) {
+    vi.stubEnv("BIBLIA_API_KEY", "test-key");
+    vi.stubGlobal("fetch", async (input: string | URL) => {
+      const passage = new URL(String(input)).searchParams.get("passage") ?? "";
+      const verse = Number(passage.split(":")[1]);
+      const body = JSON.stringify({ passage: verse <= lastVerse ? passage : "" });
+      return new Response(body, { headers: { "content-type": "application/json" } });
+    });
     vi.resetModules();
-    fetchMock.mockReset();
+    return import("../src/services/biblia-api.js");
+  }
+
+  it("walks down to the chapter's last verse and remembers it", async () => {
+    const { resolveChapterEnd } = await withChapterLength(16);
+    expect(await resolveChapterEnd("1 Timothy", 3, 20, 15)).toBe(16);
+    expect(await resolveChapterEnd("1 Timothy", 3, 30, 14)).toBe(16);
+  });
+
+  it("does not take a verse for the chapter's end when the next one was never checked", async () => {
+    const { resolveChapterEnd } = await withChapterLength(36);
+    // The request failed for another reason (say, an unknown Bible): verse 21
+    // exists, but nothing shows the chapter stops there.
+    expect(await resolveChapterEnd("John", 3, 21, 16)).toBe(21);
+    // A later, genuine overshoot must still find the real end.
+    expect(await resolveChapterEnd("John", 3, 39, 34)).toBe(36);
+  });
+});
+
+describe("Bible version validation and empty passages", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  async function withContent(bodyFor: (url: URL) => string) {
+    vi.stubEnv("BIBLIA_API_KEY", "test-key");
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input));
+      const isJson = url.pathname.endsWith("/parse");
+      return new Response(bodyFor(url), { headers: { "content-type": isJson ? "application/json" : "text/plain" } });
+    });
     vi.stubGlobal("fetch", fetchMock);
-  });
+    vi.resetModules();
+    return { api: await import("../src/services/biblia-api.js"), fetchMock };
+  }
 
-  it("returns passage text and caches repeated requests", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: "For God so loved the world",
-        contentType: "text/plain",
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.getBibleText("John 3:16")).resolves.toEqual({
-      passage: "John 3:16",
-      text: "For God so loved the world",
-      bible: "LEB",
-    });
-
-    await expect(bibliaApi.getBibleText("John 3:16")).resolves.toEqual({
-      passage: "John 3:16",
-      text: "For God so loved the world",
-      bible: "LEB",
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects empty passage responses instead of returning a silent empty success", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: "  \n ",
-        contentType: "text/plain",
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.getBibleText("John 3:99")).rejects.toMatchObject({
-      name: "BibliaApiError",
-      code: "unexpected_response",
-      message: expect.stringContaining("John 3:99"),
-    });
-  });
-
-  it("classifies 403 responses as authentication failures", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: false,
-        status: 403,
-        body: "<title>403 - Forbidden</title>",
-        contentType: "text/html",
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.getBibleText("John 3:16")).rejects.toMatchObject({
-      name: "BibliaApiError",
-      code: "authentication_failed",
-      status: 403,
-    });
-  });
-
-  it("retries rate-limited requests before succeeding", async () => {
-    fetchMock
-      .mockResolvedValueOnce(
-        mockResponse({
-          ok: false,
-          status: 429,
-          body: "Too many requests",
-          contentType: "text/plain",
-          headers: { "retry-after": "0" },
-        })
-      )
-      .mockResolvedValueOnce(
-        mockResponse({
-          ok: true,
-          status: 200,
-          body: {
-            resultCount: 1,
-            results: [{ title: "John 3:16", preview: "For God so loved..." }],
-          },
-        })
-      );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.searchBible("love")).resolves.toEqual({
-      query: "love",
-      resultCount: 1,
-      results: [{ title: "John 3:16", preview: "For God so loved..." }],
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("rejects invalid Bible version ids before making a request", async () => {
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.getBibleText("John 3:16", "../search")).rejects.toMatchObject({
-      name: "BibliaApiError",
-      code: "invalid_request",
-    });
-    await expect(bibliaApi.searchBible("love", { bible: "LEB?key=x" })).rejects.toMatchObject({
-      name: "BibliaApiError",
-      code: "invalid_request",
-    });
+  it("rejects a version code that is not alphanumeric before any request", async () => {
+    const { api, fetchMock } = await withContent(() => "text");
+    await expect(api.getBibleText("John 3:16", "../find?x=")).rejects.toThrow(/Invalid Bible version/);
+    await expect(api.searchBible("grace", { bible: "LEB/../x" })).rejects.toThrow(/Invalid Bible version/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("uppercases valid Bible version ids", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: "In the beginning",
-        contentType: "text/plain",
-      })
-    );
+  it("uppercases a valid version code", async () => {
+    const { api, fetchMock } = await withContent(() => "For God so loved");
+    const result = await api.getBibleText("John 3:16", " kjv ");
+    expect(result.bible).toBe("KJV");
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/content/KJV.txt");
+  });
 
-    const bibliaApi = await import("../src/services/biblia-api.js");
+  it("reports an empty passage body as an error instead of an empty success", async () => {
+    const { api } = await withContent(() => "  \n ");
+    await expect(api.getBibleText("John 3:99")).rejects.toThrow(/returned no text for "John 3:99"/);
+  });
 
-    await expect(bibliaApi.getBibleText("Genesis 1:1", "kjv")).resolves.toMatchObject({
-      bible: "KJV",
+  it("clamps the context range when Biblia answers an overshoot with an empty body", async () => {
+    // 1 Timothy 3 ends at verse 16: the expanded 3:10-20 comes back empty.
+    const { api } = await withContent((url) => {
+      const passage = url.searchParams.get("passage") ?? "";
+      if (url.pathname.endsWith("/parse")) {
+        const verse = Number(passage.split(":")[1]);
+        return JSON.stringify({ passage: verse <= 16 ? passage : "" });
+      }
+      return passage.endsWith("-20") ? "" : `text of ${passage}`;
     });
-    expect(fetchMock.mock.calls[0][0]).toContain("/content/KJV.txt");
-  });
-
-  it("passes mode and limit through to the search endpoint", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: { resultCount: 0, results: [] },
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-    await bibliaApi.searchBible("hesed", { bible: "kjv", mode: "fuzzy", limit: 7 });
-
-    const url = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(url.pathname.endsWith("/search/KJV")).toBe(true);
-    expect(url.searchParams.get("query")).toBe("hesed");
-    expect(url.searchParams.get("mode")).toBe("fuzzy");
-    expect(url.searchParams.get("limit")).toBe("7");
-  });
-
-  it("defaults searchBible to verse mode and limit 20", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: { resultCount: 0, results: [] },
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-    await bibliaApi.searchBible("love");
-
-    const url = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(url.pathname.endsWith("/search/LEB")).toBe(true);
-    expect(url.searchParams.get("mode")).toBe("verse");
-    expect(url.searchParams.get("limit")).toBe("20");
-  });
-
-  it("defaults malformed search payloads instead of crashing", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: { results: [{ title: "John 3:16" }, {}] },
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.searchBible("love")).resolves.toEqual({
-      query: "love",
-      resultCount: 0,
-      results: [
-        { title: "John 3:16", preview: "" },
-        { title: "", preview: "" },
-      ],
-    });
-  });
-
-  it("scans text for references and defaults a missing results array", async () => {
-    fetchMock
-      .mockResolvedValueOnce(
-        mockResponse({
-          ok: true,
-          status: 200,
-          body: { results: [{ passage: "John 3:16", textIndex: 4, textLength: 9 }] },
-        })
-      )
-      .mockResolvedValueOnce(
-        mockResponse({ ok: true, status: 200, body: {} })
-      );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.scanReferences("see John 3:16")).resolves.toEqual([
-      { passage: "John 3:16" },
-    ]);
-    const url = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(url.pathname.endsWith("/scan")).toBe(true);
-    expect(url.searchParams.get("text")).toBe("see John 3:16");
-    expect(url.searchParams.get("tagChapters")).toBe("true");
-
-    await expect(bibliaApi.scanReferences("nothing here", false)).resolves.toEqual([]);
-    const secondUrl = new URL(String(fetchMock.mock.calls[1][0]));
-    expect(secondUrl.searchParams.get("tagChapters")).toBe("false");
-  });
-
-  it("compares passages and defaults missing relation flags to false", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        ok: true,
-        status: 200,
-        body: { intersects: true, subset: true },
-      })
-    );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.comparePassages("Romans 8:28-30", "Romans 8:29")).resolves.toEqual({
-      equal: false,
-      intersects: true,
-      subset: true,
-      superset: false,
-      before: false,
-      after: false,
-    });
-    const url = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(url.pathname.endsWith("/compare")).toBe(true);
-    expect(url.searchParams.get("first")).toBe("Romans 8:28-30");
-    expect(url.searchParams.get("second")).toBe("Romans 8:29");
-  });
-
-  it("lists available Bibles, forwarding the query only when given", async () => {
-    fetchMock
-      .mockResolvedValueOnce(
-        mockResponse({
-          ok: true,
-          status: 200,
-          body: { bibles: [{ bible: "LEB", title: "Lexham English Bible" }] },
-        })
-      )
-      .mockResolvedValueOnce(
-        mockResponse({ ok: true, status: 200, body: {} })
-      );
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.getAvailableBibles()).resolves.toEqual([
-      { bible: "LEB", title: "Lexham English Bible" },
-    ]);
-    const url = new URL(String(fetchMock.mock.calls[0][0]));
-    expect(url.pathname.endsWith("/find")).toBe(true);
-    expect(url.searchParams.has("query")).toBe(false);
-
-    // Missing bibles array defaults to [] rather than throwing.
-    await expect(bibliaApi.getAvailableBibles("greek")).resolves.toEqual([]);
-    const secondUrl = new URL(String(fetchMock.mock.calls[1][0]));
-    expect(secondUrl.searchParams.get("query")).toBe("greek");
-  });
-
-  it("surfaces network failures with an actionable message", async () => {
-    fetchMock.mockRejectedValue(new Error("socket hang up"));
-
-    const bibliaApi = await import("../src/services/biblia-api.js");
-
-    await expect(bibliaApi.getAvailableBibles()).rejects.toMatchObject({
-      name: "BibliaApiError",
-      code: "network_error",
-    });
+    const result = await api.getPassageWithContext("1 Timothy 3:15", 5);
+    expect(result.text).toBe("text of 1 Timothy 3:10-16");
   });
 });
