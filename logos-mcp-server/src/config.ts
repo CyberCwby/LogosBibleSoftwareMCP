@@ -184,6 +184,11 @@ export const WINDOW_HELPER_SRC = join(HELPER_CACHE_DIR, "logos-window-helper.m")
 export const WINDOWS_CAPTURE_HELPER = join(HELPER_CACHE_DIR, "capture-logos-window.ps1");
 export const DISPATCH_HELPER = join(HELPER_CACHE_DIR, "dispatch-logos-url.ps1");
 export const SCREENSHOT_TEMP_DIR = HELPER_CACHE_DIR;
+// Highlight text read from the Logos Notes panel, keyed by note ID. Logos
+// stores only a highlight's offset and length, so the text the panel has
+// shown is kept here (the server's own file; no Logos file is written).
+export const HIGHLIGHT_CACHE_PATH =
+  process.env.LOGOS_MCP_HIGHLIGHT_CACHE ?? join(HELPER_CACHE_DIR, "highlight-cache.json");
 export const DEFAULT_CAPTURE_WAIT_MS = 4000;
 export const MAX_CAPTURE_WAIT_MS = 15000;
 

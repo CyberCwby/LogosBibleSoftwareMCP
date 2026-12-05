@@ -4,7 +4,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that c
 
 ## What This Does
 
-- **36 MCP tools** that let Claude read Bible text, search Scripture, find curated cross-references, navigate Logos, access your notes/highlights/favorites/clippings, check reading plans and per-book progress, browse your reading history and passage lists, read your Sermon Builder sermons, explore word studies and factbook entries, search your library catalog, find which of your books cover a passage, open commentaries and lexicons, run cross-resource searches, capture Logos panels for vision reading, read panel text (macOS, or experimentally on Windows), report the page and verse each open panel shows (Windows), normalize references, check what Logos is showing, and diagnose environment issues
+- **40 MCP tools** that let Claude read Bible text, search Scripture, find curated cross-references, navigate Logos, access your notes/highlights/favorites/clippings, check reading plans and per-book progress, browse your reading history and passage lists, read your Sermon Builder sermons, explore word studies and factbook entries, search your library catalog, find which of your books cover a passage, open commentaries and lexicons, run cross-resource searches, capture Logos panels for vision reading, read panel text (macOS, or experimentally on Windows), report the page and verse each open panel shows (Windows), read the text of your highlights from the Notes panel and find their pages (Windows), normalize references, check what Logos is showing, and diagnose environment issues
 - **3 MCP prompts** (`socratic-study`, `word-study`, `passage-overview`) and your **notebooks as MCP resources**, for any prompt- and resource-capable client
 - **A Socratic Bible Study agent** that guides you through Scripture using questions (not lectures), welcoming any denominational background, with four questioning layers: Observation, Interpretation, Correlation, and Application
 - **A QA Tool Tester agent** that systematically exercises all tools and produces a pass/fail/skip report
@@ -73,7 +73,7 @@ BIBLIA_API_KEY=your_api_key_here
 claude
 ```
 
-Once Claude Code starts, type `/mcp` to check that the "logos" server appears with 36 tools.
+Once Claude Code starts, type `/mcp` to check that the "logos" server appears with 40 tools.
 
 ## Using with Claude Desktop or Cowork
 
@@ -124,12 +124,17 @@ Tools that open things in the Logos desktop app
 | `read_resource_at` | macOS only: opens a resource at a passage and returns its text in one step |
 | `get_resource_text` | Windows only, experimental: reads the visible text of an open resource panel through UI Automation |
 | `get_panel_locations` | Windows only, read-only: lists each open panel with its resource IDs and current page, Bible reference and bibliographic data, through the Logos COM API |
+| `read_notes_panel` | Windows only, read-only: reads the entries the Notes panel has rendered (highlight text, notes, course answers), matches them to the notes database and caches the highlight text |
+| `refresh_notes_panel_cache` | Windows only: scrolls the Notes panel with the mouse wheel (moves the cursor) to cache highlight text in bulk; needs `confirm: true` |
+| `get_highlight_page` | Windows only: opens highlights or notes at their position and reads the printed page through the COM API (moves a resource panel) |
 
 **How opens are confirmed.** `navigate_passage`, `open_resource`, `open_guide`, `open_factbook`, `open_word_study` and `search_all` watch Logos's own history (`history.db`) after sending the link. The reply says the item opened, that Logos was already showing it, that Logos recorded nothing but visited that location within the last day (its tab is most likely still open: Logos records no visit when it switches to an open tab; where the window title names it, the reply says Logos is showing it), or that Logos did not confirm it (usually because Logos is busy). On macOS a link that is not confirmed is sent once more, which fills in a guide that opened as an empty tab on the first try. On a Logos version without `history.db`, they report that the link was sent, as before.
 
 **Opening at a page.** `open_resource` takes `page` (a page label as printed: `85`, `xiv`) instead of `reference`; passing both is an error. The page link was verified on Logos 55 (Windows) only. A new history row confirms that the resource opened, not where, so for a page the reply also says whether Logos's history records that page (`Reference=page.<label>`), and cautions when it records another location, as happens for a resource without page numbers (`get_resource_references` lists `page` for those that have them). Without history the reply says the page is not confirmed. When the desktop app is unavailable the resource opens in the web app without the page, and the reply says so: there is no verified web-app page link.
 
 **Where am I reading?** `get_panel_locations` (Windows) asks the running Logos, through its COM API (`LogosBibleSoftware.Launcher`), what each open panel shows. It changes nothing on screen. For a resource panel it returns the panel's own resource ID (from the file name, e.g. `cpc-heb`), the catalog ID(s) it maps to through `ResourceManager.db` (e.g. `LLS:29.63.4`; a few file names are shared, so all candidates are listed), every reference Logos reports, and the convenience fields `page` (`85`, `xiv`), `pageRef` (`Page.p 85`), `bible` and `biblio`. Use it to cite the page or verse you are reading, or to reopen a book at the same page with `open_resource`. Filters: `kind` (e.g. `Resource`), `active_only`; `format: "json"` for the records. Some resources have no page numbers and report no page. On macOS and Linux it reports that it needs the Windows COM API.
+
+**Highlight text.** Logos stores a highlight's position (resource, offset, length) but never its text. The Notes panel shows the text, so on Windows `read_notes_panel` reads what that panel has rendered (about 100 entries around where it is scrolled) through UI Automation, sending no input, and matches each entry to Logos's notes database: by resource (its abbreviation, or for books without one the abbreviation Logos generates from the title, e.g. `QHA:BSE`), then in the panel's order (newest modified first, ties by newest note ID) by text length, or for notes and course answers by their own text. Pairs that only fit by position are marked uncertain. Every highlight text read goes into a cache (`%LOCALAPPDATA%\logos-mcp\cache\highlight-cache.json`, or `LOGOS_MCP_HIGHLIGHT_CACHE`), the server's own file; `get_highlight_text` answers from it and says how many matching highlights are not cached yet. The panel cuts long highlights at about 900 characters (marked truncated). `refresh_notes_panel_cache` fills the cache in one go by scrolling the panel with real mouse-wheel input, the only input that scrolls it, so it moves the cursor (and puts it back after each step) and needs Logos visible with the Notes tab showing; it takes `confirm: true`, and `x`/`y` if the automatic point misses the list. `get_highlight_page` opens highlights or notes at their exact position (`logosres:<id>;off=<offset>`, verified on Logos 55) and reads the page through the COM API, moving a resource panel for each; resources without page numbers are skipped.
 
 ### Search & Discovery
 Tools for searching Bible text and library resources
@@ -158,7 +163,8 @@ Tools for accessing your notes, highlights, favorites, reading plans and history
 
 | Tool | What it does |
 |------|-------------|
-| `get_user_notes` | Reads your study notes from Logos |
+| `get_user_notes` | Reads your study notes and course-activity answers (`kind` filter); `format: "json"` adds each note's kind, its text as Markdown with links kept, and the resource and offset it is anchored to |
+| `get_highlight_text` | The text of your highlights, from the cache `read_notes_panel` fills; filter by resource, passage, words or note IDs; reports how many matching highlights are not cached yet |
 | `get_user_highlights` | Reads your highlights: style, resource, the passage covered, and date; `group_by` counts them by style or resource |
 | `get_clippings` | Reads your saved clippings (excerpt text you clipped from resources) |
 | `get_favorites` | Lists your saved favorites/bookmarks |
@@ -256,7 +262,7 @@ LogosBibleSoftwareMCP/
 │   ├── package.json
 │   ├── tsconfig.json
 │   ├── src/
-│   │   ├── index.ts                   # MCP server entry point (36 tools, 3 prompts, notebook resources)
+│   │   ├── index.ts                   # MCP server entry point (40 tools, 3 prompts, notebook resources)
 │   │   ├── cli.ts                     # Diagnose CLI entry point
 │   │   ├── config.ts                  # Paths, API config, constants
 │   │   ├── types.ts                   # Shared TypeScript types
@@ -270,13 +276,14 @@ LogosBibleSoftwareMCP/
 │   │   │   ├── cross-references.ts    # Curated openbible.info cross-references
 │   │   │   ├── ui-automation-reader.ts # Windows UI Automation panel text (get_resource_text)
 │   │   │   ├── panel-locations.ts     # Open panels and their locations via the Logos COM API (Windows)
+│   │   │   ├── notes-panel.ts         # Highlight text from the Notes panel, its cache, and highlight pages (Windows)
 │   │   │   ├── knowledge-lookup.ts    # Factbook names -> knowledge-base IDs
 │   │   │   ├── db.ts                  # Shared read-only SQLite helpers
 │   │   │   ├── sqlite-reader.ts       # Read-only Logos SQLite access
 │   │   │   ├── study-data.ts          # Reading plans, progress, history, passage lists
 │   │   │   ├── catalog-reader.ts      # Library catalog search and passage coverage (catalog.db)
 │   │   │   └── screenshot-capture.ts  # macOS window capture
-│   │   └── utils/                     # clippings.ts (blob decoding), output.ts (json format), strip-markup.ts, tool-text.ts
+│   │   └── utils/                     # clippings.ts (blob decoding), output.ts (json format), rich-text.ts (note text to Markdown), strip-markup.ts, tool-text.ts
 │   ├── scripts/                       # fetch-cross-references.mjs (npm run fetch-xrefs)
 │   ├── data/                          # cross-references.tsv.gz once downloaded
 │   ├── tests/                         # Vitest suite; helpers/ builds fixture databases and runs the server over stdio

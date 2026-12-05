@@ -1,5 +1,6 @@
 import { DB_PATHS } from "../config.js";
 import { stripRichText } from "../utils/strip-markup.js";
+import { richTextToMarkdown } from "../utils/rich-text.js";
 import { decodeLogosBlob, extractClippingText } from "../utils/clippings.js";
 import { getResourceTitles } from "./catalog-reader.js";
 import type Database from "better-sqlite3";
@@ -482,6 +483,44 @@ export interface NoteResult {
   anchorRawReferences: string[];
   /** Tags parsed from tagsJson (empty array on parse failure). */
   tags: string[];
+  /** "note" (Kind 0), "answer" (Kind 3, a course-activity answer) or "other". */
+  kind: NoteKind;
+  /** The note's text as Markdown, words exactly as stored: lines, "- " list items and links kept. */
+  contentMarkdown: string | null;
+  /** Resource of the first text-range anchor, e.g. "LLS:CNFRMDMGHSSN" (null when none). */
+  anchorResourceId: string | null;
+  /** Character offset of that anchor in the resource (null when none). */
+  anchorOffset: number | null;
+}
+
+export type NoteKind = "note" | "answer" | "other";
+
+export function noteKind(kind: number | null | undefined): NoteKind {
+  return kind === 0 ? "note" : kind === 3 ? "answer" : "other";
+}
+
+/** The first textRange anchor in AnchorsJson, or nulls. */
+export function firstTextRange(anchorsJson: string | null): { resourceId: string | null; offset: number | null; length: number | null } {
+  const none = { resourceId: null, offset: null, length: null };
+  if (!anchorsJson) return none;
+  let anchors: unknown;
+  try {
+    anchors = JSON.parse(anchorsJson);
+  } catch {
+    return none;
+  }
+  if (!Array.isArray(anchors)) return none;
+  for (const a of anchors) {
+    const tr = (a as { textRange?: { resourceId?: unknown; offset?: unknown; length?: unknown } } | null)?.textRange;
+    if (tr && typeof tr.resourceId === "string") {
+      return {
+        resourceId: tr.resourceId,
+        offset: typeof tr.offset === "number" ? tr.offset : null,
+        length: typeof tr.length === "number" ? tr.length : null,
+      };
+    }
+  }
+  return none;
 }
 
 export function getUserNotes(options: {
@@ -491,13 +530,15 @@ export function getUserNotes(options: {
   limit?: number;
   query?: string;
   passage?: string;
+  /** Only these kinds (default: all kinds that carry text, i.e. notes and course answers). */
+  kinds?: NoteKind[];
 } = {}): NoteResult[] {
   const db = openDb(DB_PATHS.notes);
   try {
     let sql = `
       SELECT n.NoteId, n.ExternalId, n.ContentRichText, n.CreatedDate,
              n.ModifiedDate, nb.Title as NotebookTitle,
-             n.AnchorsJson, n.TagsJson
+             n.AnchorsJson, n.TagsJson, n.Kind
       FROM Notes n
       LEFT JOIN Notebooks nb ON n.NotebookExternalId = nb.ExternalId AND nb.IsDeleted = 0
       WHERE n.IsDeleted = 0 AND n.IsTrashed = 0
@@ -513,6 +554,16 @@ export function getUserNotes(options: {
     if (options.notebookExternalId) {
       sql += " AND n.NotebookExternalId = ?";
       params.push(options.notebookExternalId);
+    }
+
+    if (options.kinds && options.kinds.length > 0) {
+      const codes = options.kinds.flatMap((k) => (k === "note" ? [0] : k === "answer" ? [3] : []));
+      const other = options.kinds.includes("other");
+      const parts: string[] = [];
+      if (codes.length > 0) parts.push(`n.Kind IN (${codes.map(() => "?").join(", ")})`);
+      if (other) parts.push("n.Kind NOT IN (0, 3)");
+      sql += ` AND (${parts.join(" OR ")})`;
+      params.push(...codes);
     }
 
     sql += " ORDER BY n.ModifiedDate DESC";
@@ -537,13 +588,25 @@ export function getUserNotes(options: {
       NotebookTitle: string | null;
       AnchorsJson: string | null;
       TagsJson: string | null;
+      Kind: number | null;
     }>;
     const facetRefs = getFacetReferences(db, rows.map((r) => r.NoteId));
 
     const notes = rows
-      .map((r) => {
+      .map((r): NoteResult => {
         const anchors = describeAnchors(facetRefs.get(r.NoteId), r.AnchorsJson);
+        const range = firstTextRange(r.AnchorsJson);
+        let markdown: string | null;
+        try {
+          markdown = richTextToMarkdown(r.ContentRichText) || null;
+        } catch {
+          markdown = null;
+        }
         return {
+          kind: noteKind(r.Kind),
+          contentMarkdown: markdown,
+          anchorResourceId: range.resourceId,
+          anchorOffset: range.offset,
           noteId: r.NoteId,
           externalId: r.ExternalId,
           content: stripRichText(r.ContentRichText),
@@ -566,6 +629,125 @@ export function getUserNotes(options: {
   } finally {
     db.close();
   }
+}
+
+/** A live highlight, note or answer anchored to a resource's text, as the Notes panel lists it. */
+export interface PanelRow {
+  noteId: number;
+  kind: "highlight" | NoteKind;
+  modifiedDate: string;
+  createdDate: string;
+  resourceId: string;
+  offset: number | null;
+  /** Stored length of the anchored text; for a highlight, about the length of its text. */
+  length: number | null;
+  /** Markdown of a note's or answer's own text (null for highlights). */
+  contentMarkdown: string | null;
+}
+
+/**
+ * Every live highlight (Kind 1), note (Kind 0) and course answer (Kind 3)
+ * with a text-range anchor, newest first in the Notes panel's order:
+ * ModifiedDate, then NoteId, both descending.
+ */
+export function getPanelRows(): PanelRow[] {
+  const db = openDb(DB_PATHS.notes);
+  try {
+    const rows = db.prepare(`
+      SELECT NoteId, Kind, ModifiedDate, CreatedDate, AnchorsJson, ContentRichText
+      FROM Notes
+      WHERE Kind IN (0, 1, 3) AND IsDeleted = 0 AND IsTrashed = 0
+      ORDER BY ModifiedDate DESC, NoteId DESC
+    `).all() as Array<{
+      NoteId: number;
+      Kind: number;
+      ModifiedDate: string | null;
+      CreatedDate: string;
+      AnchorsJson: string | null;
+      ContentRichText: string | null;
+    }>;
+    const out: PanelRow[] = [];
+    for (const r of rows) {
+      const range = firstTextRange(r.AnchorsJson);
+      if (!range.resourceId) continue;
+      let markdown: string | null = null;
+      if (r.Kind !== 1) {
+        try {
+          markdown = richTextToMarkdown(r.ContentRichText);
+        } catch {
+          markdown = null;
+        }
+      }
+      out.push({
+        noteId: r.NoteId,
+        kind: r.Kind === 1 ? "highlight" : noteKind(r.Kind),
+        modifiedDate: r.ModifiedDate ?? r.CreatedDate,
+        createdDate: r.CreatedDate,
+        resourceId: range.resourceId,
+        offset: range.offset,
+        length: range.length,
+        contentMarkdown: markdown,
+      });
+    }
+    return out;
+  } finally {
+    db.close();
+  }
+}
+
+/** A live highlight with its anchor, for answering get_highlight_text. */
+export interface HighlightIndexEntry {
+  noteId: number;
+  resourceId: string;
+  offset: number | null;
+  length: number | null;
+  modifiedDate: string | null;
+  reference: string | null;
+  rawReferences: string[];
+}
+
+/**
+ * Live highlights (Kind 1) with their anchors, newest first, optionally
+ * limited to a resource (exact catalog ID, "LLS:" prefix optional,
+ * case-insensitive) and to a passage.
+ */
+export function getHighlightIndex(options: { resourceId?: string; passage?: string } = {}): HighlightIndexEntry[] {
+  const db = openDb(DB_PATHS.notes);
+  try {
+    const rows = db.prepare(`
+      SELECT NoteId, AnchorsJson, ModifiedDate FROM Notes
+      WHERE Kind = 1 AND IsDeleted = 0 AND IsTrashed = 0
+      ORDER BY ModifiedDate DESC, NoteId DESC
+    `).all() as Array<{ NoteId: number; AnchorsJson: string | null; ModifiedDate: string | null }>;
+    const wantedId = options.resourceId ? normalizeResourceId(options.resourceId) : null;
+    const facetRefs = getFacetReferences(db, rows.map((r) => r.NoteId));
+    const entries = rows
+      .map((r): HighlightIndexEntry => {
+        const range = firstTextRange(r.AnchorsJson);
+        const anchors = describeAnchors(facetRefs.get(r.NoteId), r.AnchorsJson);
+        return {
+          noteId: r.NoteId,
+          resourceId: range.resourceId ?? "",
+          offset: range.offset,
+          length: range.length,
+          modifiedDate: r.ModifiedDate,
+          reference: anchors.reference,
+          rawReferences: anchors.rawReferences,
+        };
+      })
+      .filter((e) => (wantedId ? normalizeResourceId(e.resourceId) === wantedId : true));
+    if (!options.passage) return entries;
+    const wanted = passageRange(options.passage);
+    return entries.filter((e) => anchoredWithin(e.rawReferences, wanted));
+  } finally {
+    db.close();
+  }
+}
+
+/** Catalog resource ID in comparison form: lowercase, without the "LLS:" prefix. */
+export function normalizeResourceId(id: string): string {
+  const s = id.trim().toLowerCase();
+  return s.startsWith("lls:") ? s.slice(4) : s;
 }
 
 export interface NotebookInfo {
