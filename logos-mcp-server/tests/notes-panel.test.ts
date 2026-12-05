@@ -19,6 +19,8 @@ import {
   saveHighlightCache,
   mergeIntoCache,
   collectNewEntries,
+  orderedCollector,
+  psScrollNotesPanelSource,
   planPageLookups,
   embedJson,
   psScrollNotesPanelSource,
@@ -240,6 +242,34 @@ describe("highlight cache", () => {
     expect(Object.keys(back.highlights).sort()).toEqual(["1", "4"]);
     expect(back.highlights["4"].text).toBe("Cut, now whole.");
     expect(JSON.parse(readFileSync(path, "utf8")).version).toBe(1);
+  });
+});
+
+describe("orderedCollector", () => {
+  it("keeps display order when scrolling down", () => {
+    const c = orderedCollector(false);
+    c.add([entry("a"), entry("b"), entry("c")]);
+    c.add([entry("c"), entry("d")]);
+    expect(c.entries().map((e) => e.text)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("keeps display order when scrolling up (new entries appear above)", () => {
+    const c = orderedCollector(true);
+    expect(c.add([entry("d"), entry("e"), entry("f")])).toBe(3);
+    expect(c.add([entry("b"), entry("c"), entry("d"), entry("e")])).toBe(2);
+    c.add([entry("a"), entry("b")]);
+    expect(c.entries().map((e) => e.text)).toEqual(["a", "b", "c", "d", "e", "f"]);
+    expect(c.count()).toBe(6);
+  });
+});
+
+describe("psScrollNotesPanelSource", () => {
+  it("sends the wheel up only when asked", () => {
+    const decode = (src: string) =>
+      JSON.parse(Buffer.from(/FromBase64String\('([^']+)'\)/.exec(src)![1], "base64").toString("utf8"));
+    expect(decode(psScrollNotesPanelSource({ notches: 40, up: true })).up).toBe(true);
+    expect(decode(psScrollNotesPanelSource({ notches: 40 })).up).toBeUndefined();
+    expect(psScrollNotesPanelSource({ notches: 40 })).toContain("{ 120 } else { -120 }");
   });
 });
 

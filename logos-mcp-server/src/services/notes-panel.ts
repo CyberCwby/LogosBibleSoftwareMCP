@@ -724,7 +724,7 @@ export function embedJson(value: unknown): string {
 // the given x/y or else 60% down the WPF tab control that holds the Notes
 // tab (its rect is reliable, unlike CEF's), and only if the Notes tab is the
 // selected one and the point is on a Logos window (nothing covering it).
-export function psScrollNotesPanelSource(input: { x?: number; y?: number; notches: number }): string {
+export function psScrollNotesPanelSource(input: { x?: number; y?: number; notches: number; up?: boolean }): string {
   return `${PS_RESULT_HELPERS}
 try {
   $in = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${embedJson(input)}')) | ConvertFrom-Json
@@ -774,7 +774,8 @@ public static class NotesWheel {
   $old = New-Object NotesWheel+P; [void][NotesWheel]::GetCursorPos([ref]$old)
   try {
     [void][NotesWheel]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 100
-    for ($i = 0; $i -lt [int]$in.notches; $i++) { [NotesWheel]::mouse_event(0x0800, 0, 0, -120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 25 }
+    $delta = if ($in.up -eq $true) { 120 } else { -120 }
+    for ($i = 0; $i -lt [int]$in.notches; $i++) { [NotesWheel]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero); Start-Sleep -Milliseconds 25 }
   } finally {
     [void][NotesWheel]::SetCursorPos($old.X, $old.Y)
   }
@@ -823,6 +824,27 @@ export interface RefreshOptions {
   settleMs?: number;
   x?: number;
   y?: number;
+  /** Scroll toward older entries ("down", default) or newer ones ("up"). */
+  direction?: "down" | "up";
+}
+
+/**
+ * Collects a refresh's steps in display order. Scrolling up, each step's new
+ * entries sit above the ones already seen, so steps are taken in reverse and
+ * the result reversed back.
+ */
+export function orderedCollector(up: boolean): {
+  add(step: PanelEntry[]): number;
+  entries(): PanelEntry[];
+  count(): number;
+} {
+  const collected: PanelEntry[] = [];
+  const seen = new Set<string>();
+  return {
+    add: (step) => collectNewEntries(collected, seen, up ? [...step].reverse() : step),
+    entries: () => (up ? [...collected].reverse() : [...collected]),
+    count: () => collected.length,
+  };
 }
 
 /**
@@ -838,18 +860,18 @@ export async function refreshNotesPanelCache(
   const stallSteps = options.stallSteps ?? 6;
   const notches = options.notches ?? 40;
   const settleMs = options.settleMs ?? 900;
-  const collected: PanelEntry[] = [];
-  const seen = new Set<string>();
+  const up = options.direction === "up";
+  const collector = orderedCollector(up);
   let total: number | null = null;
   let stall = 0;
   let steps = 0;
-  const scroll = psScrollNotesPanelSource({ x: options.x, y: options.y, notches });
-  while (collected.length < maxEntries) {
+  const scroll = psScrollNotesPanelSource({ x: options.x, y: options.y, notches, up });
+  while (collector.count() < maxEntries) {
     const tokens = await readPanelTokens(platform);
     total ??= panelResultCount(tokens);
-    const added = collectNewEntries(collected, seen, parsePanelTokens(tokens));
+    const added = collector.add(parsePanelTokens(tokens));
     stall = added === 0 ? stall + 1 : 0;
-    if (stall >= stallSteps || (total !== null && collected.length >= total)) break;
+    if (stall >= stallSteps || (total !== null && collector.count() >= total)) break;
     const res = await runPowerShell(scroll, 30_000);
     if (res.ok !== true) {
       const code = typeof res.error === "string" ? res.error : "";
@@ -858,8 +880,11 @@ export async function refreshNotesPanelCache(
     steps++;
     await new Promise((r) => setTimeout(r, settleMs));
   }
-  const reading = joinAndCache(collected.slice(0, maxEntries), total, { window: true });
-  return { ...reading, steps, collected: Math.min(collected.length, maxEntries) };
+  // Scrolling up, the entries past maxEntries are the oldest (bottom) ones.
+  const all = collector.entries();
+  const kept = up ? all.slice(Math.max(0, all.length - maxEntries)) : all.slice(0, maxEntries);
+  const reading = joinAndCache(kept, total, { window: true });
+  return { ...reading, steps, collected: kept.length };
 }
 
 // ─── Page of a highlight or note ───────────────────────────────────────────

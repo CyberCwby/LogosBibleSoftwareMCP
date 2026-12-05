@@ -1614,17 +1614,18 @@ async function main() {
     {
       confirm: z.literal(true).describe("Must be true: confirms the user agreed to have the cursor moved"),
       max_entries: z.number().int().min(1).max(5000).optional().describe("Stop after this many entries (default: 500)"),
+      direction: z.enum(["down", "up"]).optional().describe("Scroll toward older entries ('down', default) or newer ones ('up', e.g. when the panel is scrolled to the bottom)"),
       x: z.number().int().optional().describe("Screen x (physical pixels) of a point inside the Notes list, if the automatic point misses it"),
       y: z.number().int().optional().describe("Screen y (physical pixels) of that point"),
       format: formatParam,
     },
-    async ({ max_entries, x, y, format }) => {
+    async ({ max_entries, direction, x, y, format }) => {
       if (process.platform !== "win32") return err(NOTES_PANEL_WINDOWS_ONLY);
       if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
       if ((x === undefined) !== (y === undefined)) return err("Give both x and y, or neither.");
       let reading: Awaited<ReturnType<typeof refreshNotesPanelCache>>;
       try {
-        reading = await withUiLock(() => refreshNotesPanelCache({ maxEntries: max_entries, x, y }));
+        reading = await withUiLock(() => refreshNotesPanelCache({ maxEntries: max_entries, direction, x, y }));
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }
