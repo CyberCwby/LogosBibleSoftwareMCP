@@ -3,10 +3,17 @@ import { toLogosUrlRef } from "./reference-parser.js";
 // Links into the Logos web app (app.logos.com) and ref.ly, used when the
 // desktop app is not running (LOGOS_MODE=auto) or never (LOGOS_MODE=web).
 // Unlike the desktop links in logos-urls.ts, these are not confirmed through
-// Logos's history: the browser opens them and nothing reports back. ref.ly
-// passage and resource links are Logos's public short links; the web app's
-// guide, Factbook and word-study pages may not deep-link, so those carry a
-// note telling the user what to do if the page opens without the target.
+// Logos's history: the browser opens them and nothing reports back.
+//
+// Checked in a signed-in browser on 2026-12-05:
+// - ref.ly resource links open the book at the reference in the web app
+//   (they redirect to app.logos.com/books/LLS%3A…/references/bible.…).
+// - ref.ly passage links open the passage on biblia.com, not the web app.
+// - app.logos.com/search?q= works, and kind=factbook opens its Factbook tab;
+//   app.logos.com/factbook?q= only lands on the Dashboard.
+// - app.logos.com/guides ignores guide and passage/word parameters and shows
+//   the Guided study list, so guide and word-study links open that list and
+//   the note says what to choose there.
 
 const WEB_APP_BASE = "https://app.logos.com";
 
@@ -21,7 +28,10 @@ export interface WebTarget {
  * @throws When the reference cannot be parsed.
  */
 export function webPassageTarget(reference: string): WebTarget {
-  return { url: `https://ref.ly/${toLogosUrlRef(reference)}` };
+  return {
+    url: `https://ref.ly/${toLogosUrlRef(reference)}`,
+    note: "This opens the passage on biblia.com (Logos's public Bible site), not in the Logos web app.",
+  };
 }
 
 /**
@@ -41,15 +51,15 @@ export function webResourceTarget(resourceId: string, reference?: string): WebTa
 
 export function webWordStudyTarget(word: string): WebTarget {
   return {
-    url: `${WEB_APP_BASE}/guides?t=${encodeURIComponent("Bible Word Study")}&word=${encodeURIComponent(word)}`,
-    note: `If the page did not open the word study, choose "Bible Word Study" in Guides and enter "${word}".`,
+    url: `${WEB_APP_BASE}/guides`,
+    note: `The web app cannot open a word study from a link: this opens Guided study. Choose "Bible Word Study" there and enter "${word}".`,
   };
 }
 
 export function webFactbookTarget(topic: string): WebTarget {
   return {
-    url: `${WEB_APP_BASE}/factbook?q=${encodeURIComponent(topic)}`,
-    note: `If the page did not open the entry, search Factbook for "${topic}".`,
+    url: `${WEB_APP_BASE}/search?q=${encodeURIComponent(topic)}&kind=factbook`,
+    note: `This opens the web app's Factbook search for "${topic}"; choose the entry from the results.`,
   };
 }
 
@@ -59,9 +69,10 @@ export function webFactbookTarget(topic: string): WebTarget {
  * @throws When the reference cannot be parsed.
  */
 export function webGuideTarget(guideTitle: string, reference: string): WebTarget {
+  toLogosUrlRef(reference); // still validate the reference: a bad one is the caller's error either way
   return {
-    url: `${WEB_APP_BASE}/guides?t=${encodeURIComponent(guideTitle)}&ref=bible.${toLogosUrlRef(reference)}`,
-    note: `If the page did not open the guide, choose "${guideTitle}" in Guides and enter ${reference}.`,
+    url: `${WEB_APP_BASE}/guides`,
+    note: `The web app cannot open a guide from a link: this opens Guided study. Choose "${guideTitle}" there and enter ${reference}.`,
   };
 }
 

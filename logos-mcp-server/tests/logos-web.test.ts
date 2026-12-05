@@ -9,8 +9,9 @@ import {
 } from "../src/services/logos-web.js";
 
 describe("Logos web-app links", () => {
-  it("opens passages through ref.ly in Logos link form", () => {
+  it("opens passages through ref.ly in Logos link form, and says they open on biblia.com", () => {
     expect(webPassageTarget("Romans 8:28-30").url).toBe("https://ref.ly/Ro8.28-8.30");
+    expect(webPassageTarget("Romans 8:28-30").note).toContain("biblia.com");
   });
 
   it("opens resources through ref.ly without the LLS: prefix", () => {
@@ -20,11 +21,24 @@ describe("Logos web-app links", () => {
     expect(webResourceTarget("LLS:LEB").url).toBe("https://ref.ly/logosres/leb");
   });
 
-  it("encodes free text and carries a caveat for pages that may not deep-link", () => {
-    expect(webWordStudyTarget("χάρις").url).toContain("word=%CF%87%CE%AC%CF%81%CE%B9%CF%82");
-    expect(webFactbookTarget("Moses & Aaron").url).toBe("https://app.logos.com/factbook?q=Moses%20%26%20Aaron");
+  it("sends Factbook to the web app's Factbook search (factbook?q= only reaches the Dashboard)", () => {
+    expect(webFactbookTarget("Moses & Aaron").url).toBe("https://app.logos.com/search?q=Moses%20%26%20Aaron&kind=factbook");
     expect(webFactbookTarget("Moses").note).toContain("Factbook");
-    expect(webGuideTarget("Passage Guide", "John 3:16").url).toBe("https://app.logos.com/guides?t=Passage%20Guide&ref=bible.Jn3.16");
+  });
+
+  it("opens Guided study for guides and word studies, which the web app cannot deep-link, and says what to choose", () => {
+    const word = webWordStudyTarget("χάρις");
+    expect(word.url).toBe("https://app.logos.com/guides");
+    expect(word.note).toContain('"Bible Word Study"');
+    expect(word.note).toContain("χάρις");
+    const guide = webGuideTarget("Passage Guide", "John 3:16");
+    expect(guide.url).toBe("https://app.logos.com/guides");
+    expect(guide.note).toContain('"Passage Guide"');
+    expect(guide.note).toContain("John 3:16");
+    expect(guide.note).not.toMatch(/^If /);
+  });
+
+  it("searches the web app", () => {
     expect(webSearchTarget("faith").url).toBe("https://app.logos.com/search?q=faith");
   });
 

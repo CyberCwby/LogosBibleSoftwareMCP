@@ -224,7 +224,17 @@ When the Logos desktop app is not running, the UI tools (`navigate_passage`, `op
 - `desktop`: never the web app; the tools reply that Logos is not running
 - `web`: always the web app
 
-Web-app opens are not confirmed through Logos's history the way desktop opens are, and the web app's Factbook, guide and word-study pages may not deep-link; the reply then says what to do. A Topic Guide has no web equivalent. On Linux, where there is no desktop Logos, these tools work only through the web app.
+Web-app opens are not confirmed through Logos's history the way desktop opens are. What each one does (checked in a signed-in browser, December 2026):
+
+| Tool | Web target |
+|---|---|
+| `open_resource` | Opens the book at the reference in the web app (`ref.ly/logosres/…`) |
+| `navigate_passage` | Opens the passage on biblia.com (`ref.ly/…`), not in the web app |
+| `search_all` | Opens the web app's search |
+| `open_factbook` | Opens the web app's Factbook search for the topic; choose the entry from the results |
+| `open_guide`, `open_word_study` | The web app can't open these from a link: it opens Guided study, and the reply says which guide to choose and what to enter |
+
+A Topic Guide has no web equivalent. On Linux, where there is no desktop Logos, these tools work only through the web app.
 
 ## Using the Socratic Bible Study Agent
 
