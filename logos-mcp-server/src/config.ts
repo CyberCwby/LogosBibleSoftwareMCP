@@ -189,6 +189,13 @@ export const SCREENSHOT_TEMP_DIR = HELPER_CACHE_DIR;
 // shown is kept here (the server's own file; no Logos file is written).
 export const HIGHLIGHT_CACHE_PATH =
   process.env.LOGOS_MCP_HIGHLIGHT_CACHE ?? join(HELPER_CACHE_DIR, "highlight-cache.json");
+// Bible text and reference parses from the Biblia API, which never change for
+// a given version and passage, kept on disk so repeat lookups skip the network
+// (and its rate limit). LOGOS_MCP_BIBLE_CACHE sets the directory; an empty value
+// turns the disk cache off. It is off under the test runner unless set, so
+// stubbed responses never land in the real cache.
+export const BIBLE_TEXT_CACHE_DIR =
+  process.env.LOGOS_MCP_BIBLE_CACHE ?? (process.env.VITEST ? "" : join(HELPER_CACHE_DIR, "bible-text"));
 export const DEFAULT_CAPTURE_WAIT_MS = 4000;
 export const MAX_CAPTURE_WAIT_MS = 15000;
 
