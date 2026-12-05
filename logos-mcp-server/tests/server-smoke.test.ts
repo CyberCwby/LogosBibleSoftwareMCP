@@ -33,7 +33,10 @@ describe("server smoke test", () => {
 
   it("registers every tool", async () => {
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(36);
+    expect(tools).toHaveLength(40);
+    expect(tools.map((t) => t.name)).toEqual(
+      expect.arrayContaining(["read_notes_panel", "get_highlight_text", "refresh_notes_panel_cache", "get_highlight_page"])
+    );
   });
 
   it("shows a highlight's verse and date", async () => {
