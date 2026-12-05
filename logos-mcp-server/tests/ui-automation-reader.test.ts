@@ -231,6 +231,57 @@ describe("readResourceText", () => {
     await expect(readResourceText()).resolves.toMatchObject({ text: "recovered text" });
   });
 
+  it("targets an exact panel title, as one token, with the activate flag", async () => {
+    platformMock.mockReturnValue("win32");
+    respondWith(JSON.stringify({ success: true, tabName: "NAC - The New American Commentary: Hebrews", pages: [b64("text")], activated: true }));
+    const { readResourceText } = await import("../src/services/ui-automation-reader.js");
+
+    const result = await readResourceText(undefined, 1, { exactTitle: "NAC - The New American Commentary: Hebrews", activate: true });
+
+    const args = execFileMock.mock.calls[0][1] as string[];
+    expect(args).toContain("-ExactTitle:NAC - The New American Commentary: Hebrews");
+    expect(args).toContain("-Activate:1");
+    expect(args.some((a) => a.startsWith("-TabName"))).toBe(false);
+    expect(result.activated).toBe(true);
+  });
+
+  it("passes -Activate:0 when activation is not allowed, and explains a hidden tab", async () => {
+    platformMock.mockReturnValue("win32");
+    respondWith(JSON.stringify({ success: false, error: "TAB_NOT_SELECTED" }));
+    const { readResourceText } = await import("../src/services/ui-automation-reader.js");
+
+    await expect(readResourceText(undefined, 1, { exactTitle: "ESV", activate: false })).rejects.toThrow(/not the visible tab/);
+    expect(execFileMock.mock.calls[0][1] as string[]).toContain("-Activate:0");
+  });
+
+  it("reports when scrolling was refused because Logos could not come to the front", async () => {
+    platformMock.mockReturnValue("win32");
+    respondWith(JSON.stringify({ success: true, tabName: "ESV", pages: [b64("first page")], scrollRefused: "NOT_FOREGROUND" }));
+    const { readResourceText } = await import("../src/services/ui-automation-reader.js");
+
+    const result = await readResourceText(undefined, 5, { exactTitle: "ESV" });
+    expect(result).toMatchObject({ text: "first page", pageCount: 1, scrollRefused: "NOT_FOREGROUND" });
+  });
+
+  it("checks the foreground window before any Page Down", async () => {
+    // The script itself: GetForegroundWindow is compared before SendKeys runs.
+    platformMock.mockReturnValue("win32");
+    let script = "";
+    execFileMock.mockImplementation(async (...args: unknown[]) => {
+      const a = args[1] as string[];
+      const { readFileSync } = await vi.importActual<typeof import("fs")>("fs");
+      script = readFileSync(a[a.indexOf("-File") + 1], "utf8");
+      const callback = args[args.length - 1] as (error: Error | null, stdout: string, stderr: string) => void;
+      callback(null, JSON.stringify({ success: true, tabName: "ESV", pages: [b64("t")] }), "");
+    });
+    const { readResourceText } = await import("../src/services/ui-automation-reader.js");
+    await readResourceText(undefined, 2);
+    const fg = script.indexOf("GetForegroundWindow() -ne $hwnd");
+    const keys = script.indexOf('SendWait("{PGDN}")');
+    expect(fg).toBeGreaterThan(0);
+    expect(keys).toBeGreaterThan(fg);
+  });
+
   it("includes stderr in the error when PowerShell produces no output", async () => {
     platformMock.mockReturnValue("win32");
     execFileMock.mockImplementation((...args: unknown[]) => {

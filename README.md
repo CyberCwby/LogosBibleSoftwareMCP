@@ -122,7 +122,7 @@ Tools that open things in the Logos desktop app
 | `capture_panel_screenshot` | Navigates Logos and captures the window as an image for AI vision (macOS and Windows) |
 | `read_panel_text` | macOS only: reads the text of the open resource panel by selecting and copying it |
 | `read_resource_at` | macOS only: opens a resource at a passage and returns its text in one step |
-| `get_resource_text` | Windows only, experimental: reads the visible text of an open resource panel through UI Automation |
+| `get_resource_text` | Windows only, experimental: reads the visible text of a resource panel through UI Automation. The panel is chosen through the COM API (the active resource panel, or `resource_id` / `tab_name`), its hidden tab is brought forward if needed (no keystrokes), and the result names the resource and its page/Bible range before and after |
 | `get_panel_locations` | Windows only, read-only: lists each open panel with its resource IDs and current page, Bible reference and bibliographic data, through the Logos COM API |
 | `read_notes_panel` | Windows only, read-only: reads the entries the Notes panel has rendered (highlight text, notes, course answers), matches them to the notes database and caches the highlight text |
 | `refresh_notes_panel_cache` | Windows only: scrolls the Notes panel with the mouse wheel (moves the cursor) to cache highlight text in bulk; needs `confirm: true` |
@@ -288,6 +288,7 @@ LogosBibleSoftwareMCP/
 │   │   │   ├── logos-web.ts           # Logos web-app links (LOGOS_MODE fallback)
 │   │   │   ├── cross-references.ts    # Curated openbible.info cross-references
 │   │   │   ├── ui-automation-reader.ts # Windows UI Automation panel text (get_resource_text)
+│   │   │   ├── resource-panel-text.ts # Chooses the panel for get_resource_text through the COM API
 │   │   │   ├── panel-locations.ts     # Open panels and their locations via the Logos COM API (Windows)
 │   │   │   ├── notes-panel.ts         # Highlight text from the Notes panel, its cache, and highlight pages (Windows)
 │   │   │   ├── knowledge-lookup.ts    # Factbook names -> knowledge-base IDs
@@ -413,6 +414,8 @@ The `passage` filter of `get_user_notes` and `get_user_highlights` matches on th
 **Quick diagnostic check** - Run `cd logos-mcp-server && npm run diagnose` to verify all data paths, databases, and API configuration before launching Claude Code.
 
 **"BIBLIA_API_KEY is not set"** - Get a free key at [bibliaapi.com](https://bibliaapi.com/) and add it to the `env` block in `.mcp.json`. Bible-text tools need it, but Logos-local tools (notes, highlights, clippings, library catalog) work without it.
+
+**Biblia API caching and retries** - Bible text and reference parses never change for a given version and passage, so they are kept on disk (Windows: `%LOCALAPPDATA%\logos-mcp\cache\bible-text`; macOS: `~/Library/Caches/logos-mcp/bible-text`; set `LOGOS_MCP_BIBLE_CACHE` to another directory, or to an empty value to turn it off). Every request is also cached in memory for 5 minutes. Requests time out after 15 seconds and are retried twice with backoff on network errors, timeouts, 429 (honouring `Retry-After` up to 20 seconds) and 5xx; other 4xx answers (such as 404 for a verse past the end of a chapter) are not retried.
 
 **"Database not found"** - Logos isn't installed, or your data is at a non-standard path. Locate your databases (macOS: `find ~/Library/Application\ Support/Logos4 -name "*.db" -maxdepth 5`; Windows PowerShell: `Get-ChildItem $env:LOCALAPPDATA\Logos -Recurse -Filter *.db`) and set `LOGOS_DATA_DIR`.
 

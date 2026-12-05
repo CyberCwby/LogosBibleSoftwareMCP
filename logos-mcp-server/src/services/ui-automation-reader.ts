@@ -12,13 +12,34 @@ export interface ResourceTextResult {
   text: string;
   charCount: number;
   pageCount: number;
+  /** The tab was brought forward (UI Automation Select) to read it. */
+  activated?: boolean;
+  /** Set when more pages were asked for but scrolling was not attempted. */
+  scrollRefused?: "NOT_FOREGROUND";
 }
+
+/** How `readResourceText` finds the panel when not by partial tab name. */
+export interface ReadTargetOptions {
+  /** Exact tab title of the panel (the Logos COM panel title). */
+  exactTitle?: string;
+  /** Select that tab through UI Automation when it is not the visible one. */
+  activate?: boolean;
+}
+
+const TARGET_ERRORS: Record<string, string> = {
+  TAB_NOT_FOUND: "Could not find that panel's tab in the Logos window.",
+  TAB_NOT_SELECTED: "That panel's tab is not the visible tab in its pane (pass activate to bring it forward).",
+  TAB_NOT_SELECTABLE: "Could not bring that panel's tab forward through UI Automation.",
+  TAB_HAS_NO_DOCUMENT: "That panel shows no readable document text (it may still be loading, or be a non-text resource).",
+};
 
 // The script takes its inputs as PowerShell parameters (passed safely through
 // the execFile argument array) rather than string interpolation, so tab names
 // containing quotes or wildcard characters cannot break it.
 const AUTOMATION_SCRIPT = `param(
     [string]$TabName = "",
+    [string]$ExactTitle = "",
+    [int]$Activate = 0,
     [int]$MaxPages = 1
 )
 
@@ -76,6 +97,54 @@ try {
     $wantTab = $TabName.ToLowerInvariant()
     $targetDoc = $null
     $targetTab = ""
+    $activated = $false
+
+    # --- Exact panel (chosen through the COM API): its tab carries the panel's title ---
+    if ($ExactTitle -ne "") {
+        $tabCond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::TabItem
+        )
+        $tabHits = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tabCond) | Where-Object { $_.Current.Name -eq $ExactTitle })
+        if ($tabHits.Count -eq 0) {
+            Write-Json @{ success = $false; error = "TAB_NOT_FOUND" }
+            exit
+        }
+        $tab = $null
+        foreach ($t in $tabHits) {
+            try { if ($t.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { $tab = $t; break } } catch {}
+        }
+        if (-not $tab) {
+            if ($Activate -ne 1) {
+                Write-Json @{ success = $false; error = "TAB_NOT_SELECTED" }
+                exit
+            }
+            # Bring the tab forward in its pane through UI Automation: no
+            # keystrokes or clicks, and Logos need not be in the foreground.
+            $tab = $tabHits[0]
+            try { $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select(); $activated = $true } catch {
+                Write-Json @{ success = $false; error = "TAB_NOT_SELECTABLE" }
+                exit
+            }
+        }
+        for ($attempt = 0; $attempt -lt 10 -and -not $targetDoc; $attempt++) {
+            if ($attempt -gt 0) { Start-Sleep -Milliseconds 500 }
+            $docs = @()
+            foreach ($d in $tab.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cefCond)) { $docs += $d }
+            foreach ($d in $tab.FindAll([System.Windows.Automation.TreeScope]::Descendants, $docTypeCond)) { $docs += $d }
+            foreach ($doc in $docs) {
+                foreach ($p in $doc.GetSupportedPatterns()) {
+                    if ($p.ProgrammaticName -match "Value|Text") { $targetDoc = $doc; break }
+                }
+                if ($targetDoc) { break }
+            }
+        }
+        $targetTab = $ExactTitle
+        if (-not $targetDoc) {
+            Write-Json @{ success = $false; error = "TAB_HAS_NO_DOCUMENT"; activated = $activated }
+            exit
+        }
+    }
 
     # Panels render asynchronously after open_resource, so poll briefly before
     # concluding there is nothing to read.
@@ -146,12 +215,21 @@ using System.Runtime.InteropServices;
 public class W32 {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 }
 "@
         $hwnd = $proc.MainWindowHandle
         [void][W32]::ShowWindow($hwnd, 9)
         Start-Sleep -Milliseconds 300
         [void][W32]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 200
+        # Windows may refuse to bring Logos forward (focus-stealing rules).
+        # Page Down would then go to whatever window is in front, so stop
+        # with the first page instead of sending keystrokes blind.
+        if ([W32]::GetForegroundWindow() -ne $hwnd) {
+            Write-Json @{ success = $true; tabName = $targetTab; pages = $pages; activated = $activated; scrollRefused = "NOT_FOREGROUND" }
+            exit
+        }
         # Focus the document panel itself so PGDN scrolls it, not whichever
         # control happened to hold keyboard focus.
         try { $targetDoc.SetFocus() } catch {}
@@ -174,6 +252,7 @@ public class W32 {
         success = $true
         tabName = $targetTab
         pages = $pages
+        activated = $activated
     }
 } catch {
     Write-Json @{ success = $false; error = $_.Exception.Message }
@@ -225,6 +304,8 @@ interface AutomationOutput {
   pages?: string[];
   error?: string;
   availableTabs?: string[];
+  activated?: boolean;
+  scrollRefused?: string;
 }
 
 /**
@@ -261,6 +342,7 @@ export function parseAutomationOutput(rawOutput: string): AutomationOutput {
 export async function readResourceText(
   tabName?: string,
   maxPages?: number,
+  target: ReadTargetOptions = {},
 ): Promise<ResourceTextResult> {
   if (platform() !== "win32") {
     throw new Error("Resource text extraction requires Windows");
@@ -287,6 +369,10 @@ export async function readResourceText(
   // parameter is omitted and the script's default ("") applies.
   if (tabName !== undefined && tabName !== "") {
     psArgs.push(`-TabName:${tabName}`);
+  }
+  if (target.exactTitle) {
+    psArgs.push(`-ExactTitle:${target.exactTitle}`);
+    psArgs.push(`-Activate:${target.activate ? 1 : 0}`);
   }
 
   let rawOutput = "";
@@ -317,7 +403,7 @@ export async function readResourceText(
     const result = parseAutomationOutput(rawOutput);
 
     if (!result.success) {
-      const errMsg = result.error ?? "Unknown error reading resource text";
+      const errMsg = (result.error && TARGET_ERRORS[result.error]) ?? result.error ?? "Unknown error reading resource text";
       if (result.availableTabs && result.availableTabs.length > 0) {
         throw new Error(`${errMsg}\nOpen tabs: ${result.availableTabs.join(", ")}`);
       }
@@ -335,6 +421,8 @@ export async function readResourceText(
       text: merged.text,
       charCount: merged.text.length,
       pageCount: merged.pageCount,
+      ...(result.activated ? { activated: true } : {}),
+      ...(result.scrollRefused === "NOT_FOREGROUND" ? { scrollRefused: "NOT_FOREGROUND" as const } : {}),
     };
   } finally {
     await unlink(scriptPath).catch(() => {});

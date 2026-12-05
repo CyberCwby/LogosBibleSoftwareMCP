@@ -1,11 +1,155 @@
-import { BIBLIA_API_KEY, BIBLIA_API_BASE, DEFAULT_BIBLE } from "../config.js";
+import { createHash } from "crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { join } from "path";
+import { BIBLIA_API_KEY, BIBLIA_API_BASE, DEFAULT_BIBLE, BIBLE_TEXT_CACHE_DIR } from "../config.js";
 import { expandRange, parseReference } from "./reference-parser.js";
 import { toBibliaRef } from "./reference-parser.js";
 import type { BibleTextResult, BibleSearchResult, BibleSearchHit, ScanResult, CompareResult, BibleInfo } from "../types.js";
 
+// ─── Fetch with caching and retry ───────────────────────────────────────────
+//
+// Restored from the fork (lost in the robrawks merge) and extended:
+// - an in-memory cache (5 minutes, 200 entries) for every request;
+// - a disk cache for requests whose answer never changes (Bible text for a
+//   version and passage, and reference parses), see BIBLE_TEXT_CACHE_DIR;
+// - a per-attempt timeout;
+// - retry with exponential backoff on network errors, timeouts, 429 and 5xx,
+//   honouring Retry-After (up to MAX_RETRY_AFTER_S); no retry on other 4xx.
+
+const MEMORY_TTL_MS = 5 * 60 * 1000;
+const MAX_MEMORY_ENTRIES = 200;
+const MAX_RETRIES = 2;
+const REQUEST_TIMEOUT_MS = 15_000;
+// A server asking for a longer wait than this gets an immediate rate-limit
+// error instead of a stalled tool call.
+const MAX_RETRY_AFTER_S = 20;
+
+export class BibliaApiError extends Error {
+  code: "missing_api_key" | "authentication_failed" | "rate_limited" | "network_error" | "service_unavailable" | "unexpected_response";
+  status?: number;
+  retryAfterSeconds?: number;
+
+  constructor(
+    code: BibliaApiError["code"],
+    message: string,
+    options: { status?: number; retryAfterSeconds?: number; cause?: unknown } = {}
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "BibliaApiError";
+    this.code = code;
+    this.status = options.status;
+    this.retryAfterSeconds = options.retryAfterSeconds;
+  }
+}
+
+type MemoryEntry = { expiresAt: number; value: unknown };
+const memoryCache = new Map<string, MemoryEntry>();
+
+let sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Replaces the backoff sleep (tests); returns the previous one. */
+export function setRetrySleepForTests(fn: (ms: number) => Promise<void>): (ms: number) => Promise<void> {
+  const prev = sleep;
+  sleep = fn;
+  return prev;
+}
+
+/** Cache key: path plus sorted parameters (the API key is never part of it). */
+export function cacheKeyFor(path: string, params: Record<string, string>): string {
+  const normalized = Object.entries(params)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("&");
+  return `${path}?${normalized}`;
+}
+
+/** Requests whose answer never changes, so they may be kept on disk. */
+export function isImmutableRequest(path: string): boolean {
+  return path.startsWith("/content/") || path === "/parse";
+}
+
+function memoryGet(key: string): unknown | undefined {
+  const hit = memoryCache.get(key);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    memoryCache.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function memorySet(key: string, value: unknown): void {
+  while (memoryCache.size >= MAX_MEMORY_ENTRIES) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    memoryCache.delete(oldest);
+  }
+  memoryCache.set(key, { expiresAt: Date.now() + MEMORY_TTL_MS, value });
+}
+
+function diskPath(key: string): string {
+  return join(BIBLE_TEXT_CACHE_DIR, `${createHash("sha256").update(key).digest("hex")}.json`);
+}
+
+function diskGet(key: string): unknown | undefined {
+  if (!BIBLE_TEXT_CACHE_DIR) return undefined;
+  try {
+    const entry = JSON.parse(readFileSync(diskPath(key), "utf8")) as { key?: string; value?: unknown };
+    // The key is stored too, so a hash collision can never serve the wrong passage.
+    return entry.key === key ? entry.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function diskSet(key: string, value: unknown): void {
+  if (!BIBLE_TEXT_CACHE_DIR) return;
+  try {
+    mkdirSync(BIBLE_TEXT_CACHE_DIR, { recursive: true });
+    const file = diskPath(key);
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ key, value, savedAt: new Date().toISOString() }), "utf8");
+    renameSync(tmp, file);
+  } catch {
+    // A cache that cannot be written only costs a later network call.
+  }
+}
+
+/** Seconds from a Retry-After header (delta-seconds or HTTP date). */
+export function parseRetryAfterSeconds(header: string | null, now: number = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds;
+  const at = Date.parse(header);
+  if (Number.isNaN(at)) return undefined;
+  return Math.max(0, Math.ceil((at - now) / 1000));
+}
+
+function digest(body: string): string {
+  // Error bodies can be full HTML blobs — keep the message digestible.
+  const s = body.replace(/\s+/g, " ").trim();
+  return s.length > 200 ? `${s.slice(0, 200)}…` : s;
+}
+
+function isEmptyPayload(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length === 0;
+}
+
 async function bibliaFetch(path: string, params: Record<string, string>): Promise<unknown> {
   if (!BIBLIA_API_KEY) {
-    throw new Error("BIBLIA_API_KEY is not set. Get a free key at https://bibliaapi.com");
+    throw new BibliaApiError("missing_api_key", "BIBLIA_API_KEY is not set. Get a free key at https://bibliaapi.com");
+  }
+
+  const key = cacheKeyFor(path, params);
+  const remembered = memoryGet(key);
+  if (remembered !== undefined) return remembered;
+  const immutable = isImmutableRequest(path);
+  if (immutable) {
+    const stored = diskGet(key);
+    if (stored !== undefined) {
+      memorySet(key, stored);
+      return stored;
+    }
   }
 
   const url = new URL(`${BIBLIA_API_BASE}${path}`);
@@ -14,19 +158,71 @@ async function bibliaFetch(path: string, params: Record<string, string>): Promis
     url.searchParams.set(k, v);
   }
 
-  const res = await fetch(url.toString());
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    // Error bodies can be full HTML blobs — keep the message digestible.
-    const snippet = body.length > 200 ? `${body.slice(0, 200)}…` : body;
-    throw new Error(`Biblia API error ${res.status}: ${snippet}`);
-  }
+  for (let attempt = 0; ; attempt++) {
+    const canRetry = attempt < MAX_RETRIES;
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    } catch (error) {
+      if (canRetry) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
+      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      throw new BibliaApiError(
+        "network_error",
+        timedOut
+          ? `The Biblia API did not answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Try again shortly.`
+          : "Could not reach the Biblia API. Check the internet connection and try again.",
+        { cause: error }
+      );
+    }
 
-  const contentType = res.headers.get("content-type") ?? "";
-  if (contentType.includes("application/json")) {
-    return res.json();
+    if (!res.ok) {
+      const detail = digest(await res.text().catch(() => ""));
+      const status = res.status;
+      if (status === 429) {
+        const retryAfter = parseRetryAfterSeconds(res.headers.get("retry-after"));
+        if (canRetry && (retryAfter === undefined || retryAfter <= MAX_RETRY_AFTER_S)) {
+          await sleep(retryAfter !== undefined ? retryAfter * 1000 : 500 * 2 ** attempt);
+          continue;
+        }
+        throw new BibliaApiError(
+          "rate_limited",
+          retryAfter !== undefined
+            ? `Biblia API error 429: rate limit exceeded. Retry after about ${retryAfter} seconds.`
+            : "Biblia API error 429: rate limit exceeded. Wait a moment and try again.",
+          { status, retryAfterSeconds: retryAfter }
+        );
+      }
+      if (status >= 500) {
+        if (canRetry) {
+          await sleep(500 * 2 ** attempt);
+          continue;
+        }
+        throw new BibliaApiError("service_unavailable", `Biblia API error ${status}: ${detail || "temporarily unavailable; try again shortly."}`, { status });
+      }
+      if (status === 401 || status === 403) {
+        throw new BibliaApiError(
+          "authentication_failed",
+          `Biblia API error ${status}: the API key was rejected. Check BIBLIA_API_KEY.${detail ? ` ${detail}` : ""}`,
+          { status }
+        );
+      }
+      // Other 4xx (e.g. 404 for a passage past the end of a chapter) is an
+      // answer, not a transient failure. The status stays in the message:
+      // getPassageWithContext looks for "404".
+      throw new BibliaApiError("unexpected_response", `Biblia API error ${status}: ${detail}`, { status });
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    const payload: unknown = contentType.includes("application/json") ? await res.json() : await res.text();
+    if (!isEmptyPayload(payload)) {
+      memorySet(key, payload);
+      if (immutable) diskSet(key, payload);
+    }
+    return payload;
   }
-  return res.text();
 }
 
 /**
