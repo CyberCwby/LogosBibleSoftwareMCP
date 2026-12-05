@@ -296,8 +296,14 @@ async function main() {
         .describe("Resource ID of the Bible to open it in, e.g. 'LLS:LEB' (find IDs with get_library_catalog type 'Bible'). Default: the user's preferred Bible"),
     },
     async ({ reference, bible_resource_id }) => {
-      const web = await desktopUnavailable(`Bible passage ${reference}`, () =>
-        bible_resource_id ? webResourceTarget(bible_resource_id, reference) : webPassageTarget(reference));
+      // The web app cannot open a resource at a passage, so a named Bible is
+      // dropped in favour of the passage link, which does land on the verse.
+      const web = await desktopUnavailable(`Bible passage ${reference}`, () => {
+        const target = webPassageTarget(reference);
+        return bible_resource_id
+          ? { ...target, note: `This opens the passage in the web's default Bible; the web app cannot open \`${bible_resource_id}\` at a passage.` }
+          : target;
+      });
       if (web) return web;
       // With no Bible named, the link opens the user's preferred Bible; the
       // history check then accepts whichever resource landed on the reference.
@@ -822,13 +828,8 @@ async function main() {
       if (page !== undefined && !page.trim()) return err("page is empty. Pass a page label such as '85' or 'xiv'.");
       const label = page?.trim();
       const at = reference ? ` at ${reference}` : label ? ` at page ${label}` : "";
-      const web = await desktopUnavailable(`resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`, () => {
-        const target = webResourceTarget(resource_id, reference);
-        if (!label) return target;
-        // No verified web-app page link exists, so open the resource without it.
-        const skipped = `Page ${label} could not be applied (the web app has no verified page link), so the resource opens at its default position.`;
-        return { ...target, note: target.note ? `${skipped} ${target.note}` : skipped };
-      });
+      const web = await desktopUnavailable(`resource \`${resource_id}\`${at}`, () =>
+        webResourceTarget(resource_id, { reference, page: label }));
       if (web) return web;
       const target: HistoryTarget = { kind: "resource", resourceId: resource_id, reference, page: label };
       const opened = await openAndConfirm(target, () => buildResourceUrl(resource_id, reference, label));

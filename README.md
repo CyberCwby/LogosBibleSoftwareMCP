@@ -218,13 +218,26 @@ Your Logos notebooks are exposed as **resources** at `logos://notebooks/{noteboo
 
 ### Web-app fallback
 
-When the Logos desktop app is not running, the UI tools (`navigate_passage`, `open_resource`, `open_guide` for a Bible passage, `open_factbook`, `open_word_study`, `search_all`) open the same target in the Logos web app in your default browser (passages and resources through `ref.ly`, the rest on `app.logos.com`). Set `LOGOS_MODE` in the server `env` to choose:
+When the Logos desktop app is not running, the UI tools (`navigate_passage`, `open_resource`, `open_guide` for a Bible passage, `open_factbook`, `open_word_study`, `search_all`) open the same target in the Logos web app in your default browser (passages through `ref.ly`, the rest on `app.logos.com`). Set `LOGOS_MODE` in the server `env` to choose:
 
 - `auto` (default): the desktop app when Logos is running, otherwise the web app
 - `desktop`: never the web app; the tools reply that Logos is not running
 - `web`: always the web app
 
-Web-app opens are not confirmed through Logos's history the way desktop opens are, and the web app's Factbook, guide and word-study pages may not deep-link; the reply then says what to do. A Topic Guide has no web equivalent. On Linux, where there is no desktop Logos, these tools work only through the web app.
+Web-app opens are not confirmed through Logos's history the way desktop opens are. What the web app can open (checked by hand, December 2026):
+
+- **Opens the target**
+  - a passage
+  - a resource
+  - a resource at a printed page
+  - a search
+  - Factbook search results for a topic
+- **Opens partway, and the reply says where to go next**
+  - a resource at a Bible passage: the book opens where it was last left
+  - `navigate_passage` with a chosen Bible: the passage opens in the web's default Bible
+  - guides and word studies: the guide list opens
+
+A Topic Guide has no web equivalent. On Linux, where there is no desktop Logos, these tools work only through the web app.
 
 ## Using the Socratic Bible Study Agent
 
