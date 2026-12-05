@@ -56,7 +56,7 @@ import {
   type WebTarget,
 } from "./services/logos-web.js";
 import { findCrossReferences, isCrossReferenceDataAvailable } from "./services/cross-references.js";
-import { readResourceText } from "./services/ui-automation-reader.js";
+import { readResourcePanel, describeLocation } from "./services/resource-panel-text.js";
 import { getPanelLocations, PANEL_LOCATIONS_WINDOWS_ONLY, type PanelLocation } from "./services/panel-locations.js";
 import {
   readNotesPanel,
@@ -1421,21 +1421,41 @@ async function main() {
   // ── 30. get_resource_text ─────────────────────────────────────────────────
   server.tool(
     "get_resource_text",
-    "[EXPERIMENTAL] Read the visible text of a resource panel open in Logos, through the Windows UI Automation accessibility API. Windows only (on macOS use read_panel_text or read_resource_at). Captures only rendered text (~2000 characters per page) without structure; max_pages > 1 brings Logos to the foreground and scrolls with Page Down, merging the overlap between pages. Typical flow: open_resource, then this tool.",
+    "[EXPERIMENTAL] Read the visible text of a resource panel open in Logos. The panel is chosen through the Logos COM API: the active resource panel by default, or the one showing resource_id, or the one whose title contains tab_name; its text is read through Windows UI Automation, and the result says which resource was read and its page/Bible range before and after. If that panel's tab is hidden behind another in its pane it is brought forward (UI Automation, no keystrokes) unless activate is false. Windows only (on macOS use read_panel_text or read_resource_at). Captures only rendered text (~2000 characters per page) without structure; max_pages > 1 brings Logos to the foreground and scrolls with Page Down, and stops after the first page instead if Windows will not bring Logos forward. Typical flow: open_resource, then this tool.",
     {
-      tab_name: z.string().optional().describe("Part of the tab/resource name to read (case-insensitive). Default: the first document panel"),
+      resource_id: z.string().optional().describe("Read the panel showing this resource: catalog ID (e.g. 'LLS:29.63.4', prefix optional) or panel resource ID (e.g. 'cpc-heb', from get_panel_locations)"),
+      tab_name: z.string().optional().describe("Read the resource panel whose title contains this (case-insensitive). Default: the active resource panel"),
       max_pages: z.number().int().min(1).max(50).optional().describe("Pages to read (default: 1 = visible text only)"),
+      activate: z.boolean().optional().describe("Bring the panel's tab forward if another tab hides it (default: true)"),
     },
-    async ({ tab_name, max_pages }) => {
+    async ({ resource_id, tab_name, max_pages, activate }) => {
       if (process.platform !== "win32") {
         return err("get_resource_text is Windows-only. On macOS use read_panel_text or read_resource_at.");
       }
       if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
       try {
         // Scrolling sends keystrokes, so it must not overlap another UI tool.
-        const result = await withUiLock(() => readResourceText(tab_name, max_pages));
-        const header = `**${result.tabName}** (${result.charCount} chars, ${result.pageCount} page${result.pageCount === 1 ? "" : "s"})`;
-        return text(`${header}\n\n${result.text}`);
+        const result = await withUiLock(() =>
+          readResourcePanel({ resourceId: resource_id, tabName: tab_name, maxPages: max_pages, activate })
+        );
+        const ids = [result.before.resourceIds[0], result.before.panelResourceId].filter(Boolean).join(", ");
+        const how = {
+          resource_id: "matched resource_id",
+          tab_name: "matched tab_name",
+          active: "the active panel",
+          only: "the only resource panel open",
+        }[result.choice.how];
+        const lines = [
+          `**${result.before.title}**${ids ? ` (${ids})` : ""} — ${how}${result.choice.alsoMatched > 0 ? `; ${result.choice.alsoMatched} other panel(s) also matched` : ""}`,
+          `Location: ${describeLocation(result.before)}` +
+            (result.after && describeLocation(result.after) !== describeLocation(result.before) ? ` → after reading: ${describeLocation(result.after)}` : ""),
+          `${result.charCount} chars, ${result.pageCount} page${result.pageCount === 1 ? "" : "s"}` +
+            (result.activated ? "; its tab was brought forward to read it" : ""),
+        ];
+        if (result.scrollRefused === "NOT_FOREGROUND") {
+          lines.push("Only the first page was read: Windows would not bring Logos to the front, so Page Down was not sent. Bring Logos to the front and try again for more pages.");
+        }
+        return text(`${lines.join("\n")}\n\n${result.text}`);
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }
