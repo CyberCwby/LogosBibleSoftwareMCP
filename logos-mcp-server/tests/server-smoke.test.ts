@@ -33,7 +33,7 @@ describe("server smoke test", () => {
 
   it("registers every tool", async () => {
     const { tools } = await client.listTools();
-    expect(tools).toHaveLength(35);
+    expect(tools).toHaveLength(36);
   });
 
   it("shows a highlight's verse and date", async () => {

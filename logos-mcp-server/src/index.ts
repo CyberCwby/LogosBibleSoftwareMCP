@@ -57,6 +57,7 @@ import {
 } from "./services/logos-web.js";
 import { findCrossReferences, isCrossReferenceDataAvailable } from "./services/cross-references.js";
 import { readResourceText } from "./services/ui-automation-reader.js";
+import { getPanelLocations, PANEL_LOCATIONS_WINDOWS_ONLY, type PanelLocation } from "./services/panel-locations.js";
 import {
   getUserHighlights,
   getClippings,
@@ -1442,6 +1443,50 @@ async function main() {
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }
+    }
+  );
+
+  // ── 32. get_panel_locations ───────────────────────────────────────────────
+  server.tool(
+    "get_panel_locations",
+    "Report where each open Logos panel is: its kind and title, whether it is the active panel, and for a resource panel its resource IDs (the panel's own ID such as 'cpc-heb' and the catalog ID such as 'LLS:29.63.4'), its current page ('85', 'xiv'), Bible reference and bibliographic data. Use to cite the page or verse of what the user is reading, to find a panel's resource ID, or to get a page to pass to open_resource. Read-only: changes nothing on screen. Windows only (uses the Logos COM API); Logos must be running.",
+    {
+      kind: z.string().optional().describe("Only panels of this kind, e.g. 'Resource' or 'NotesTool' (case-insensitive)"),
+      active_only: z.boolean().optional().describe("Only the active panel (default: false)"),
+      format: formatParam,
+    },
+    async ({ kind, active_only, format }) => {
+      if (process.platform !== "win32") return err(PANEL_LOCATIONS_WINDOWS_ONLY);
+      if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
+      let panels: PanelLocation[];
+      try {
+        panels = await getPanelLocations({ kind, activeOnly: active_only });
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e));
+      }
+      if (format === "json") return json(panels);
+      if (panels.length === 0) {
+        return text(kind || active_only ? "No open panels matched those filters." : "Logos reports no open panels.");
+      }
+      const blocks = panels.map((p) => {
+        const lines = [`- ${p.active ? "[active] " : ""}**${p.title || "(untitled)"}** (${p.kind})`];
+        if (p.panelResourceId) {
+          const ids = p.resourceIds.length > 0 ? p.resourceIds.map((id) => `\`${id}\``).join(", ") : "catalog ID not found";
+          const title = p.resourceTitle && p.resourceTitle !== p.title ? ` — ${p.resourceTitle}` : "";
+          lines.push(`  Resource: ${ids} (panel ID \`${p.panelResourceId}\`)${title}`);
+        }
+        const where = [
+          p.page ? `page ${p.page} (\`${p.pageRef}\`)` : null,
+          p.bible,
+          p.headwords.length > 0 ? `headword ${p.headwords.map((h) => h.headword).join(", ")}` : null,
+        ].filter(Boolean);
+        if (where.length > 0) lines.push(`  At: ${where.join(" · ")}`);
+        const others = p.references.filter((r) => r.saved !== p.pageRef && r.display !== p.bible);
+        if (others.length > 0) lines.push(`  Other references: ${others.map((r) => `${r.display} (\`${r.saved}\`)`).join("; ")}`);
+        if (p.error) lines.push(`  Could not read everything: ${p.error}`);
+        return lines.join("\n");
+      });
+      return text(`${panels.length} open panel${panels.length === 1 ? "" : "s"}:\n\n${blocks.join("\n")}\n\nReopen a resource at a page with open_resource (resource_id, page).`);
     }
   );
 

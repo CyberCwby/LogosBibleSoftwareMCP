@@ -148,6 +148,9 @@ export const DB_PATHS = {
   autoComplete: join(LOGOS_CATALOG_DIR, "AutoComplete", "AutoComplete.db"),
   readingProgress: join(LOGOS_CATALOG_DIR, "ReadingProgressManager", "readingprogressmanager.db"),
   history: join(LOGOS_CATALOG_DIR, "HistoryManager", "history.db"),
+  // Resource file locations, for mapping a panel's resource ID (from the
+  // file name) to the catalog ID.
+  resourceManager: join(LOGOS_CATALOG_DIR, "ResourceManager", "ResourceManager.db"),
 } as const;
 
 // DB_PATHS entries that only some Logos versions (or a Logos that has run at
@@ -155,7 +158,7 @@ export const DB_PATHS = {
 // their tools fall back or answer "not available". visualMarkup is absent on
 // Logos 54 (highlights moved to notestool.db); AutoComplete.db is built on
 // first run.
-export const OPTIONAL_DB_NAMES: ReadonlySet<string> = new Set(["visualMarkup", "autoComplete", "readingPlans", "readingLists", "readingProgress", "history", "passageLists", "sermons"]);
+export const OPTIONAL_DB_NAMES: ReadonlySet<string> = new Set(["visualMarkup", "autoComplete", "readingPlans", "readingLists", "readingProgress", "history", "passageLists", "sermons", "resourceManager"]);
 
 // ─── Biblia API ──────────────────────────────────────────────────────────────
 
