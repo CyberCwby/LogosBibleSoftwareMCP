@@ -59,6 +59,14 @@ import { findCrossReferences, isCrossReferenceDataAvailable } from "./services/c
 import { readResourceText } from "./services/ui-automation-reader.js";
 import { getPanelLocations, PANEL_LOCATIONS_WINDOWS_ONLY, type PanelLocation } from "./services/panel-locations.js";
 import {
+  readNotesPanel,
+  refreshNotesPanelCache,
+  getHighlightPages,
+  loadHighlightCache,
+  NOTES_PANEL_WINDOWS_ONLY,
+  type NotesPanelReading,
+} from "./services/notes-panel.js";
+import {
   getUserHighlights,
   getClippings,
   getFavorites,
@@ -67,8 +75,10 @@ import {
   getReadingProgress,
   getUserNotes,
   listNotebooks,
+  getHighlightIndex,
+  getPanelRows,
 } from "./services/sqlite-reader.js";
-import { searchCatalog, getResourceTypeSummary, typeLabel, getPreferredBibleResourceId, findPassageResources, getResourceReferenceInfo } from "./services/catalog-reader.js";
+import { searchCatalog, getResourceTypeSummary, typeLabel, getPreferredBibleResourceId, findPassageResources, getResourceReferenceInfo, getResourceTitles } from "./services/catalog-reader.js";
 import { captureLogosPanel, getLogosWindowTitles } from "./services/screenshot-capture.js";
 import { getReadingPlans, getResourceReadingProgress, getReadingHistory, getPassageLists, snapshotHistory, confirmWithResend } from "./services/study-data.js";
 import { readPanelText, readPanelTextUnlocked, type PanelSelector } from "./services/panel-text.js";
@@ -253,6 +263,20 @@ function logosMilestone(ref: ParsedReference): string | null {
     result += `-${point(toGenericPoint({ book, chapter: ref.endChapter, verse: ref.endVerse }))}`;
   }
   return result;
+}
+
+// One read_notes_panel entry as text: the text (a note's or answer's full
+// text from the database), then where it is and any caution.
+function formatPanelEntry(e: NotesPanelReading["entries"][number]): string {
+  const label = e.kind === "note" ? "My note: " : e.kind === "answer" ? "My answer: " : "";
+  const body = e.kind === "note" || e.kind === "answer" ? e.contentMarkdown ?? e.text : e.text;
+  const where = [e.resourceTitle ?? e.resourceAbbr, e.reference, e.dateText].filter(Boolean).join(" · ");
+  const flags = [
+    e.noteId === null ? "not matched to the database" : `note ${e.noteId}${e.offset !== null ? `, offset ${e.offset}` : ""}`,
+    e.truncated ? "cut short by the panel" : null,
+    e.uncertain ? "matched by position; check it in Logos" : null,
+  ].filter(Boolean);
+  return `- ${label}${body.replace(/\n/g, "\n  ")}\n  (${where}; ${flags.join("; ")})`;
 }
 
 function promptMessage(body: string) {
@@ -455,16 +479,17 @@ async function main() {
   // ── 6. get_user_notes ────────────────────────────────────────────────────
   server.tool(
     "get_user_notes",
-    "Read the user's study notes from Logos Bible Software. Can filter by notebook title, full-text query, or Bible passage anchor. Returns note content, dates, anchors, and tags.",
+    "Read the user's study notes from Logos Bible Software. Can filter by notebook title, full-text query, Bible passage anchor, or kind (notes, or answers typed into course activities). Returns note content, dates, anchors, and tags; format 'json' adds each note's kind, its text as Markdown with links kept (contentMarkdown), and the resource and offset it is anchored to. For the text of highlights, use get_highlight_text.",
     {
       notebook_title: z.string().optional().describe("Filter by notebook title (partial match)"),
       query: z.string().optional().describe("Only notes whose text contains this (case-insensitive)"),
       passage: z.string().optional().describe("Only notes anchored within this book, chapter or verse range, e.g. 'John', 'Romans 8' or 'Romans 8:28-30'"),
+      kind: z.enum(["note", "answer"]).optional().describe("Only notes ('note') or only course-activity answers ('answer'). Default: both"),
       limit: z.number().optional().describe("Max notes to return (default: 20; up to 1000 with format 'json')"),
       format: formatParam,
     },
-    async ({ notebook_title, query, passage, limit, format }) => {
-      const notes = getUserNotes({ notebookTitle: notebook_title, query, passage, limit: resolveLimit(limit, 20, format) });
+    async ({ notebook_title, query, passage, kind, limit, format }) => {
+      const notes = getUserNotes({ notebookTitle: notebook_title, query, passage, kinds: kind ? [kind] : undefined, limit: resolveLimit(limit, 20, format) });
       if (format === "json") return json(notes);
       if (notes.length === 0) {
         if (notebook_title) {
@@ -483,7 +508,8 @@ async function main() {
         const date = n.modifiedDate ?? n.createdDate;
         const anchor = n.anchorReference ? ` — anchored to ${n.anchorReference}` : "";
         const tags = n.tags.length > 0 ? ` [tags: ${n.tags.join(", ")}]` : "";
-        return `${header}${anchor}${tags} (${date})\n${n.content}`;
+        const answer = n.kind === "answer" ? " [course answer]" : "";
+        return `${header}${answer}${anchor}${tags} (${date})\n${n.content}`;
       });
       return text(`Found ${notes.length} notes:\n\n${lines.join("\n\n---\n\n")}`);
     }
@@ -1487,6 +1513,178 @@ async function main() {
         return lines.join("\n");
       });
       return text(`${panels.length} open panel${panels.length === 1 ? "" : "s"}:\n\n${blocks.join("\n")}\n\nReopen a resource at a page with open_resource (resource_id, page).`);
+    }
+  );
+
+  // ── 33. read_notes_panel ──────────────────────────────────────────────────
+  server.tool(
+    "read_notes_panel",
+    "Read the entries the Logos Notes panel has rendered (about 100 around where it is scrolled): the text of each highlight, note and course answer with its resource, Bible reference and date, matched to Logos's notes database for its note ID and position. Logos stores only a highlight's position, never its text, so this is the way to get highlight text; every highlight text read is saved to a local cache that get_highlight_text answers from. Read-only: sends no input to Logos and changes nothing. Windows only; Logos must be running with the Notes panel open as the visible tab in its pane. Long highlights come through cut at about 900 characters (marked truncated).",
+    {
+      limit: z.number().optional().describe("Max entries to list (default: 50; up to 1000 with format 'json'). All rendered entries are cached either way"),
+      format: formatParam,
+    },
+    async ({ limit, format }) => {
+      if (process.platform !== "win32") return err(NOTES_PANEL_WINDOWS_ONLY);
+      if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
+      let reading: NotesPanelReading;
+      try {
+        reading = await withUiLock(() => readNotesPanel());
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e));
+      }
+      const shown = reading.entries.slice(0, resolveLimit(limit, 50, format));
+      if (format === "json") return json({ ...reading, entries: shown });
+      if (reading.entries.length === 0) return text("The Notes panel is open but shows no entries.");
+      const matched = reading.entries.filter((e) => e.noteId !== null).length;
+      const header =
+        `${reading.entries.length} entries rendered${reading.total !== null ? ` of ${reading.total} in the panel` : ""}; ` +
+        `${matched} matched to the database; ${reading.cached} highlight text${reading.cached === 1 ? "" : "s"} newly cached (${reading.cacheSize} in the cache).`;
+      return text(`${header}\n\n${shown.map(formatPanelEntry).join("\n\n")}${reading.entries.length > shown.length ? `\n\n+${reading.entries.length - shown.length} more (raise limit to see them)` : ""}`);
+    }
+  );
+
+  // ── 34. get_highlight_text ────────────────────────────────────────────────
+  server.tool(
+    "get_highlight_text",
+    "Get the text of the user's Logos highlights from the local cache that read_notes_panel and refresh_notes_panel_cache fill (Logos itself stores only a highlight's position). Filter by resource, passage, words in the text, or note IDs. Also reports how many matching highlights are not cached yet. Works offline from the cache; reads Logos's notes database read-only.",
+    {
+      resource_id: z.string().optional().describe("Only highlights in this resource (catalog ID, e.g. 'LLS:29.63.4'; the 'LLS:' prefix is optional)"),
+      passage: z.string().optional().describe("Only highlights anchored within this book, chapter or verse range, e.g. 'Hebrews 1'"),
+      query: z.string().optional().describe("Only highlights whose text contains this (case-insensitive)"),
+      note_ids: z.array(z.number().int()).optional().describe("Only these note IDs"),
+      limit: z.number().optional().describe("Max highlights to return (default: 50; up to 1000 with format 'json')"),
+      format: formatParam,
+    },
+    async ({ resource_id, passage, query, note_ids, limit, format }) => {
+      let index: ReturnType<typeof getHighlightIndex>;
+      try {
+        index = getHighlightIndex({ resourceId: resource_id, passage });
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e));
+      }
+      const wantedIds = note_ids && note_ids.length > 0 ? new Set(note_ids) : null;
+      const scoped = wantedIds ? index.filter((h) => wantedIds.has(h.noteId)) : index;
+      const cache = loadHighlightCache();
+      const needle = query?.trim().toLowerCase();
+      const withText = scoped
+        .map((h) => ({ ...h, cached: cache.highlights[String(h.noteId)] ?? null }))
+        .filter((h) => h.cached !== null);
+      const notCached = scoped.length - withText.length;
+      const matching = needle ? withText.filter((h) => h.cached!.text.toLowerCase().includes(needle)) : withText;
+      const titles = getResourceTitles([...new Set(matching.map((h) => h.resourceId))]);
+      const results = matching.slice(0, resolveLimit(limit, 50, format)).map((h) => ({
+        noteId: h.noteId,
+        resourceId: h.resourceId,
+        resourceTitle: titles.get(h.resourceId) ?? null,
+        offset: h.offset,
+        reference: h.reference ?? h.cached!.reference,
+        modifiedDate: h.modifiedDate,
+        text: h.cached!.text,
+        truncated: h.cached!.truncated,
+        uncertain: h.cached!.uncertain,
+        harvestedAt: h.cached!.harvestedAt,
+      }));
+      const fill = notCached > 0
+        ? `${notCached} matching highlight${notCached === 1 ? " is" : "s are"} not cached yet: scroll the Logos Notes panel to them and call read_notes_panel, or run refresh_notes_panel_cache.`
+        : null;
+      if (format === "json") return json({ highlights: results, matched: matching.length, notCached });
+      if (results.length === 0) {
+        return text([needle && withText.length > 0 ? `No cached highlight text contains "${query}".` : "No cached highlight text matches.", fill].filter(Boolean).join(" "));
+      }
+      const blocks = results.map((h) => {
+        const where = [h.resourceTitle ?? h.resourceId, h.reference, h.modifiedDate?.slice(0, 10)].filter(Boolean).join(" · ");
+        const flags = [
+          h.truncated ? "cut short by the Notes panel; the full text is in Logos" : null,
+          h.uncertain ? "matched by position; check it in Logos" : null,
+        ].filter(Boolean);
+        return `- ${h.text.replace(/\n/g, "\n  ")}\n  (${where}; note ${h.noteId}${h.offset !== null ? `, offset ${h.offset}` : ""}${flags.length > 0 ? `; ${flags.join("; ")}` : ""})`;
+      });
+      const more = matching.length > results.length ? `\n\n+${matching.length - results.length} more (raise limit to see them)` : "";
+      return text(`${matching.length} highlight${matching.length === 1 ? "" : "s"} with cached text:\n\n${blocks.join("\n\n")}${more}${fill ? `\n\n${fill}` : ""}`);
+    }
+  );
+
+  // ── 35. refresh_notes_panel_cache ─────────────────────────────────────────
+  server.tool(
+    "refresh_notes_panel_cache",
+    "Fill the highlight-text cache by scrolling the Logos Notes panel from where it is, reading it after each step. This MOVES THE USER'S MOUSE CURSOR: it sends real mouse-wheel input over the Notes list (Logos only scrolls that list for real input) and puts the cursor back after each step. Logos must be visible on screen with the Notes panel as the visible tab in its pane and nothing covering it, and the user should not use the mouse while it runs. Only call it when the user has asked for it; pass confirm: true. Windows only. For a single read with no input, use read_notes_panel.",
+    {
+      confirm: z.literal(true).describe("Must be true: confirms the user agreed to have the cursor moved"),
+      max_entries: z.number().int().min(1).max(5000).optional().describe("Stop after this many entries (default: 500)"),
+      x: z.number().int().optional().describe("Screen x (physical pixels) of a point inside the Notes list, if the automatic point misses it"),
+      y: z.number().int().optional().describe("Screen y (physical pixels) of that point"),
+      format: formatParam,
+    },
+    async ({ max_entries, x, y, format }) => {
+      if (process.platform !== "win32") return err(NOTES_PANEL_WINDOWS_ONLY);
+      if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
+      if ((x === undefined) !== (y === undefined)) return err("Give both x and y, or neither.");
+      let reading: Awaited<ReturnType<typeof refreshNotesPanelCache>>;
+      try {
+        reading = await withUiLock(() => refreshNotesPanelCache({ maxEntries: max_entries, x, y }));
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e));
+      }
+      const matched = reading.entries.filter((e) => e.noteId !== null).length;
+      const summary = {
+        steps: reading.steps,
+        entriesRead: reading.collected,
+        panelTotal: reading.total,
+        matched,
+        newlyCached: reading.cached,
+        cacheSize: reading.cacheSize,
+      };
+      if (format === "json") return json(summary);
+      return text(
+        `Scrolled ${reading.steps} step${reading.steps === 1 ? "" : "s"} and read ${reading.collected} entries` +
+          `${reading.total !== null ? ` (the panel lists ${reading.total})` : ""}; ${matched} matched to the database; ` +
+          `${reading.cached} highlight text${reading.cached === 1 ? "" : "s"} newly cached (${reading.cacheSize} in the cache). ` +
+          `Ask get_highlight_text for them.`
+      );
+    }
+  );
+
+  // ── 36. get_highlight_page ────────────────────────────────────────────────
+  server.tool(
+    "get_highlight_page",
+    "Find the printed page (and Bible range) of highlights or notes: opens each in Logos at its exact text position and reads the page Logos reports. This MOVES (or opens) a resource panel in Logos for each one. Give note IDs (from get_highlight_text, read_notes_panel or get_user_notes) or a resource ID with an offset. Resources without page numbers in Logos are skipped. Windows only (Logos COM API); Logos must be running.",
+    {
+      note_ids: z.array(z.number().int()).max(50).optional().describe("Note IDs of highlights or notes (up to 50)"),
+      resource_id: z.string().optional().describe("Catalog resource ID, with offset, instead of note IDs"),
+      offset: z.number().int().min(0).optional().describe("Character offset in that resource"),
+      format: formatParam,
+    },
+    async ({ note_ids, resource_id, offset, format }) => {
+      if (process.platform !== "win32") return err("get_highlight_page needs the Logos COM API, which is only available on Windows.");
+      if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
+      let targets: Array<{ noteId: number | null; resourceId: string; offset: number }>;
+      if (note_ids && note_ids.length > 0) {
+        const rows = new Map(getPanelRows().map((r) => [r.noteId, r]));
+        const missing = note_ids.filter((id) => !rows.get(id) || rows.get(id)!.offset === null);
+        if (missing.length > 0) return err(`No live highlight or note with a text position for note ID${missing.length === 1 ? "" : "s"} ${missing.join(", ")}.`);
+        targets = note_ids.map((id) => ({ noteId: id, resourceId: rows.get(id)!.resourceId, offset: rows.get(id)!.offset! }));
+      } else if (resource_id && offset !== undefined) {
+        targets = [{ noteId: null, resourceId: resource_id, offset }];
+      } else {
+        return err("Give note_ids, or resource_id with offset.");
+      }
+      let found: Awaited<ReturnType<typeof getHighlightPages>>;
+      try {
+        found = await withUiLock(() => getHighlightPages(targets));
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e));
+      }
+      if (format === "json") return json(found);
+      const lines = found.results.map((r) => {
+        const who = r.noteId !== null ? `note ${r.noteId}` : `${r.resourceId} @ ${r.offset}`;
+        if (r.error || !r.page) {
+          return `- ${who}: no page read${r.error ? ` (${r.error})` : ""}${r.bible ? `; Bible range ${r.bible}` : ""}`;
+        }
+        return `- ${who}: page ${r.page} (\`${r.pageRef}\`)${r.bible ? ` · ${r.bible}` : ""}${r.moved ? "" : " (the panel was already there)"}`;
+      });
+      const skipped = found.skipped.map((s) => `- ${s.noteId !== null ? `note ${s.noteId}` : s.resourceId}: skipped, ${s.reason}`);
+      return text([...lines, ...skipped].join("\n") || "Nothing to look up.");
     }
   );
 
