@@ -6,6 +6,7 @@ import {
   windowTitlesAvailable,
   windowTitleShows,
   openConfirmationText,
+  pageOpenNote,
 } from "../src/utils/tool-text.js";
 
 describe("windowTitlesAvailable", () => {
@@ -149,5 +150,51 @@ describe("windowTitleShows", () => {
   it("is false when there is nothing to go on", () => {
     expect(windowTitleShows([], visit)).toBe(false);
     expect(windowTitleShows(["Logos"], { ...visit, title: " ", subtitle: null })).toBe(false);
+  });
+});
+
+describe("pageOpenNote", () => {
+  // Shapes from history.db after page links on Logos 55 (Windows).
+  const pageVisit = {
+    id: "p1",
+    title: "NAC Heb",
+    subtitle: "Page 81",
+    lastVisited: "2026-12-05T01:50:18Z",
+    kind: "Resource",
+    resourceId: "LLS:NAC35",
+    rawReference: "page.81",
+    reference: null,
+  };
+
+  it("adds nothing when the new row records the page and its subtitle says so", () => {
+    expect(pageOpenNote({ status: "confirmed", visit: pageVisit }, "81", "win32")).toBe("");
+  });
+
+  it("names the page when the row records it under a verse subtitle", () => {
+    const visit = { ...pageVisit, title: "NICNT Heb Cockerill", subtitle: "Hebrews 1:1–2a", rawReference: "page.90" };
+    expect(pageOpenNote({ status: "confirmed", visit }, "90", "win32")).toBe(" Logos's history records it at page 90.");
+  });
+
+  it("matches roman page labels regardless of case", () => {
+    const visit = { ...pageVisit, subtitle: "Page xi", rawReference: "page.xi" };
+    expect(pageOpenNote({ status: "confirmed", visit }, "XI", "win32")).toBe("");
+  });
+
+  it("cautions when the row records another location", () => {
+    const visit = { ...pageVisit, title: "CPNIVC - Hebrews", subtitle: "Hebrews 1:1", rawReference: "bible.79.1.1" };
+    const note = pageOpenNote({ status: "confirmed", visit }, "12", "win32");
+    expect(note).toContain("Caution: Logos's history records `bible.79.1.1`, not page 12");
+    expect(note).toContain("get_panel_locations");
+    expect(pageOpenNote({ status: "confirmed", visit: { ...visit, rawReference: null } }, "12", "darwin"))
+      .toBe(" Caution: Logos's history records no reference, not page 12, so the resource may not be at that page (for example if it has no page numbers).");
+  });
+
+  it("says the page is unconfirmed when there is no history to check", () => {
+    expect(pageOpenNote({ status: "unavailable" }, "85", "darwin")).toBe(" Whether Logos reached page 85 is not confirmed.");
+  });
+
+  it("adds nothing to outcomes that already required the page", () => {
+    expect(pageOpenNote({ status: "already_open", visit: pageVisit }, "81", "win32")).toBe("");
+    expect(pageOpenNote({ status: "unconfirmed" }, "81", "win32")).toBe("");
   });
 });

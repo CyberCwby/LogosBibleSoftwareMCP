@@ -111,6 +111,60 @@ describe("history confirmation for resources", () => {
   });
 });
 
+// Bookmarks as Logos 55 (Windows) records page links: the row's Reference is
+// the page even when its subtitle names a verse.
+const NAC_PAGE_81 = "Resource|Id=LLS:NAC35|Position=res/LLS:NAC35/2015-09-08T19:28:42Z/743283|Reference=page.81";
+const NAC_POSITION_ONLY = "Resource|Id=LLS:NAC35|Position=res/LLS:NAC35/2015-09-08T19:28:42Z/737666";
+
+describe("history confirmation for page opens", () => {
+  let dirs: FixtureDirs;
+  let studyData: StudyData;
+  let historyPath: string;
+  const page = (p: string): HistoryTarget => ({ kind: "resource", resourceId: "LLS:NAC35", page: p });
+
+  beforeAll(async () => {
+    ({ dirs, historyPath } = historyFixture(
+      `INSERT INTO History (Id, Title, Subtitle, LastVisited, Bookmark) VALUES
+         ('n1', 'NAC Heb', 'Page 78', '2026-10-15T06:50:00Z', '${NAC_POSITION_ONLY}'),
+         ('n2', 'NAC Heb', 'Page 81', '2026-10-15T06:58:00Z', '${NAC_PAGE_81}');`
+    ));
+    useFixtureDirs(dirs);
+    studyData = await import("../src/services/study-data.js");
+  });
+  afterAll(() => cleanupFixtureDirs(dirs));
+
+  it("compares the recorded page, ignoring case", () => {
+    expect(studyData.isPageReference("page.81", "81")).toBe(true);
+    expect(studyData.isPageReference("page.xi", "XI")).toBe(true);
+    expect(studyData.isPageReference("page.81", "8")).toBe(false);
+    expect(studyData.isPageReference("bible.79.1.1", "1")).toBe(false);
+    expect(studyData.isPageReference(null, "1")).toBe(false);
+  });
+
+  it("reports a page Logos is already showing", async () => {
+    const before = studyData.snapshotHistory(page("81"));
+    expect(before?.alreadyShowing?.id).toBe("n2");
+    const r = await studyData.waitForHistoryVisit(page("81"), before, FAST);
+    expect(r.status === "already_open" && r.visit.id).toBe("n2");
+    expect(studyData.snapshotHistory(page("78"))?.alreadyShowing).toBeNull();
+  });
+
+  it("does not take a row without that page as an earlier visit to it", async () => {
+    const before = studyData.snapshotHistory(page("78"));
+    expect(await studyData.waitForHistoryVisit(page("78"), before, RECENT)).toEqual({ status: "unconfirmed" });
+  });
+
+  it("confirms a new row for the resource and keeps the page it records", async () => {
+    const target = page("90");
+    const before = studyData.snapshotHistory(target);
+    setTimeout(() => {
+      addRow(historyPath, "n3", "NAC Heb", "Page 90", "Resource|Id=LLS:NAC35|Reference=page.90");
+    }, 50);
+    const r = await studyData.waitForHistoryVisit(target, before, { timeoutMs: 3000, intervalMs: 20 });
+    expect(r.status === "confirmed" && r.visit.rawReference).toBe("page.90");
+  });
+});
+
 const EXEGETICAL_JN_5_14 = "Guides|Key=BibleReference%7cref%3dbible.64.5.14|TemplateName=ExegeticalGuide";
 const TOPIC_SABBATH = "Guides|Key=Topic%7cref%3dbk.%2525Sabbath|TemplateName=TopicGuide";
 const SERMON_STARTER = "Guides|TemplateName=SermonStarterGuide";

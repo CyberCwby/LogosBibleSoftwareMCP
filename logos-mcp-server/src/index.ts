@@ -25,6 +25,7 @@ import {
   windowTitlesAvailable,
   windowTitleShows,
   openConfirmationText,
+  pageOpenNote,
 } from "./utils/tool-text.js";
 import { resolveLimit, sanitizeLimit, toJsonText } from "./utils/output.js";
 
@@ -56,6 +57,7 @@ import {
 } from "./services/logos-web.js";
 import { findCrossReferences, isCrossReferenceDataAvailable } from "./services/cross-references.js";
 import { readResourceText } from "./services/ui-automation-reader.js";
+import { getPanelLocations, PANEL_LOCATIONS_WINDOWS_ONLY, type PanelLocation } from "./services/panel-locations.js";
 import {
   getUserHighlights,
   getClippings,
@@ -781,20 +783,33 @@ async function main() {
   // ── 15. open_resource ─────────────────────────────────────────────────────
   server.tool(
     "open_resource",
-    "SIDE EFFECT ONLY — opens the Logos UI on screen; returns no data. Open a specific resource (commentary, lexicon, etc.) in Logos, optionally at a Bible passage. Use to show the user a resource, or to position Logos before capture_panel_screenshot. Waits several seconds for Logos to confirm the resource opened and reports what it opened.",
+    "SIDE EFFECT ONLY — opens the Logos UI on screen; returns no data. Open a specific resource (commentary, lexicon, etc.) in Logos, optionally at a Bible passage (reference) or at a printed page (page, e.g. '85' or 'xiv') for a resource that has page numbers (get_resource_references lists 'page'). Use to show the user a resource, or to position Logos before capture_panel_screenshot. Waits several seconds for Logos to confirm the resource opened and reports what it opened; for a page it says whether Logos's history records that page. Page links are verified on Windows only.",
     {
       resource_id: z.string().describe("Resource ID from the library catalog (e.g., 'LLS:CLVNCOMM')"),
       reference: z.string().optional().describe("Bible reference to navigate to within the resource (e.g., 'Romans 12:1')"),
+      page: z.string().optional().describe("Page label to open at, as printed in the book (e.g., '85', 'xiv'); get_panel_locations reports a panel's current page. Not together with reference"),
     },
-    async ({ resource_id, reference }) => {
-      const web = await desktopUnavailable(`resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`, () =>
-        webResourceTarget(resource_id, reference));
+    async ({ resource_id, reference, page }) => {
+      if (reference && page !== undefined) {
+        return err("Give either reference (a Bible passage) or page, not both.");
+      }
+      if (page !== undefined && !page.trim()) return err("page is empty. Pass a page label such as '85' or 'xiv'.");
+      const label = page?.trim();
+      const at = reference ? ` at ${reference}` : label ? ` at page ${label}` : "";
+      const web = await desktopUnavailable(`resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`, () => {
+        const target = webResourceTarget(resource_id, reference);
+        if (!label) return target;
+        // No verified web-app page link exists, so open the resource without it.
+        const skipped = `Page ${label} could not be applied (the web app has no verified page link), so the resource opens at its default position.`;
+        return { ...target, note: target.note ? `${skipped} ${target.note}` : skipped };
+      });
       if (web) return web;
-      const target: HistoryTarget = { kind: "resource", resourceId: resource_id, reference };
-      const opened = await openAndConfirm(target, () => buildResourceUrl(resource_id, reference));
+      const target: HistoryTarget = { kind: "resource", resourceId: resource_id, reference, page: label };
+      const opened = await openAndConfirm(target, () => buildResourceUrl(resource_id, reference, label));
       if (!opened.success) return err(`Failed to open resource: ${opened.error}`);
-      const what = `resource \`${resource_id}\`${reference ? ` at ${reference}` : ""}`;
-      return text(openConfirmationText(opened.confirmation, what, "resource"));
+      const what = `resource \`${resource_id}\`${at}`;
+      const pageNote = label ? pageOpenNote(opened.confirmation, label) : "";
+      return text(openConfirmationText(opened.confirmation, what, "resource") + pageNote);
     }
   );
 
@@ -1367,7 +1382,9 @@ async function main() {
             .map((r) => logosRawToHuman(r) ?? r);
           sections.push(`## Bible Coverage\n${coverage.join("; ")}`);
         }
-        sections.push("open_resource, read_resource_at and the passage tools take a Bible reference; this server has no verified link format for the other reference types.");
+        sections.push(refTypes.some((m) => m.type === "page")
+          ? "open_resource opens this resource at a Bible reference (reference) or at a printed page (page, e.g. '85' or 'xiv'); read_resource_at and the passage tools take a Bible reference. This server has no verified link format for the other reference types."
+          : "open_resource, read_resource_at and the passage tools take a Bible reference; open_resource also takes a page for resources indexed by page, which this one is not. This server has no verified link format for the other reference types.");
         return text(sections.join("\n\n"));
       } catch (e) {
         return err(`Library catalog error: ${e instanceof Error ? e.message : String(e)}`);
@@ -1426,6 +1443,50 @@ async function main() {
       } catch (e) {
         return err(e instanceof Error ? e.message : String(e));
       }
+    }
+  );
+
+  // ── 32. get_panel_locations ───────────────────────────────────────────────
+  server.tool(
+    "get_panel_locations",
+    "Report where each open Logos panel is: its kind and title, whether it is the active panel, and for a resource panel its resource IDs (the panel's own ID such as 'cpc-heb' and the catalog ID such as 'LLS:29.63.4'), its current page ('85', 'xiv'), Bible reference and bibliographic data. Use to cite the page or verse of what the user is reading, to find a panel's resource ID, or to get a page to pass to open_resource. Read-only: changes nothing on screen. Windows only (uses the Logos COM API); Logos must be running.",
+    {
+      kind: z.string().optional().describe("Only panels of this kind, e.g. 'Resource' or 'NotesTool' (case-insensitive)"),
+      active_only: z.boolean().optional().describe("Only the active panel (default: false)"),
+      format: formatParam,
+    },
+    async ({ kind, active_only, format }) => {
+      if (process.platform !== "win32") return err(PANEL_LOCATIONS_WINDOWS_ONLY);
+      if (!(await isLogosRunning())) return err("Logos is not running. Launch Logos first.");
+      let panels: PanelLocation[];
+      try {
+        panels = await getPanelLocations({ kind, activeOnly: active_only });
+      } catch (e) {
+        return err(e instanceof Error ? e.message : String(e));
+      }
+      if (format === "json") return json(panels);
+      if (panels.length === 0) {
+        return text(kind || active_only ? "No open panels matched those filters." : "Logos reports no open panels.");
+      }
+      const blocks = panels.map((p) => {
+        const lines = [`- ${p.active ? "[active] " : ""}**${p.title || "(untitled)"}** (${p.kind})`];
+        if (p.panelResourceId) {
+          const ids = p.resourceIds.length > 0 ? p.resourceIds.map((id) => `\`${id}\``).join(", ") : "catalog ID not found";
+          const title = p.resourceTitle && p.resourceTitle !== p.title ? ` — ${p.resourceTitle}` : "";
+          lines.push(`  Resource: ${ids} (panel ID \`${p.panelResourceId}\`)${title}`);
+        }
+        const where = [
+          p.page ? `page ${p.page} (\`${p.pageRef}\`)` : null,
+          p.bible,
+          p.headwords.length > 0 ? `headword ${p.headwords.map((h) => h.headword).join(", ")}` : null,
+        ].filter(Boolean);
+        if (where.length > 0) lines.push(`  At: ${where.join(" · ")}`);
+        const others = p.references.filter((r) => r.saved !== p.pageRef && r.display !== p.bible);
+        if (others.length > 0) lines.push(`  Other references: ${others.map((r) => `${r.display} (\`${r.saved}\`)`).join("; ")}`);
+        if (p.error) lines.push(`  Could not read everything: ${p.error}`);
+        return lines.join("\n");
+      });
+      return text(`${panels.length} open panel${panels.length === 1 ? "" : "s"}:\n\n${blocks.join("\n")}\n\nReopen a resource at a page with open_resource (resource_id, page).`);
     }
   );
 

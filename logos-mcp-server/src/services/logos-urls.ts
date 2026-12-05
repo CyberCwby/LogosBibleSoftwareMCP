@@ -25,16 +25,27 @@ export function buildPassageUrl(reference: string, bibleResourceId?: string): st
 }
 
 /**
- * Builds a link that opens a resource, optionally at a Bible reference.
+ * Builds a link that opens a resource, optionally at a Bible reference or at
+ * a printed page. The page form (`;ref=Page.p%20<label>`) was verified on
+ * Logos 55 (Windows) by reading the panel's page back over COM; it is not
+ * verified on macOS.
  *
  * @param resourceId - Resource ID, e.g. "LLS:29.48.20".
  * @param reference - Optional Bible reference to open it at.
+ * @param page - Optional page label to open it at, e.g. "85" or "xiv".
  * @returns The Logos URL.
- * @throws When the reference cannot be parsed.
+ * @throws When the reference cannot be parsed, the page is blank, or both a
+ *   reference and a page are given.
  */
-export function buildResourceUrl(resourceId: string, reference?: string): string {
+export function buildResourceUrl(resourceId: string, reference?: string, page?: string): string {
+  if (reference && page !== undefined) throw new Error("Give either a Bible reference or a page, not both.");
   let url = `logosres:${encodeURIComponent(resourceId)}`;
   if (reference) url += `;ref=bible.${toLogosUrlRef(reference)}`;
+  if (page !== undefined) {
+    const label = page.trim();
+    if (!label) throw new Error("The page label is empty.");
+    url += `;ref=Page.p%20${encodeURIComponent(label)}`;
+  }
   return url;
 }
 

@@ -37,6 +37,21 @@ describe("buildResourceUrl", () => {
     expect(buildResourceUrl("LLS:29.48.20", "John 5:14")).toBe("logosres:LLS%3A29.48.20;ref=bible.Jn5.14");
     expect(buildResourceUrl("LLS:29.48.20")).toBe("logosres:LLS%3A29.48.20");
   });
+
+  it("opens a resource at a page, numeric or roman", () => {
+    expect(buildResourceUrl("nicnt79heb3", undefined, "90")).toBe("logosres:nicnt79heb3;ref=Page.p%2090");
+    expect(buildResourceUrl("nicnt79heb3", undefined, "xi")).toBe("logosres:nicnt79heb3;ref=Page.p%20xi");
+    expect(buildResourceUrl("LLS:NAC35", undefined, " 81 ")).toBe("logosres:LLS%3ANAC35;ref=Page.p%2081");
+  });
+
+  it("percent-encodes odd characters in a page label", () => {
+    expect(buildResourceUrl("LLS:X", undefined, "A 1;2/3&é")).toBe("logosres:LLS%3AX;ref=Page.p%20A%201%3B2%2F3%26%C3%A9");
+  });
+
+  it("rejects a blank page, or a page together with a reference", () => {
+    expect(() => buildResourceUrl("LLS:X", undefined, "  ")).toThrow("empty");
+    expect(() => buildResourceUrl("LLS:X", "John 1:1", "5")).toThrow("not both");
+  });
 });
 
 describe("buildGuideUrl", () => {

@@ -1,4 +1,5 @@
 import type { CaptureToolType, HistoryConfirmation, HistoryVisit, KnowledgeEntry } from "../types.js";
+import { isPageReference } from "../services/study-data.js";
 
 // Window titles and screenshots come from a compiled helper on macOS (design
 // doc F15) and from PowerShell helpers on Windows. Elsewhere there is nothing
@@ -124,4 +125,35 @@ export function openConfirmationText(
     return `Sent ${what} to Logos, but Logos did not confirm opening it — Logos may be busy; try again once it responds.`;
   }
   return `Dispatched to Logos: ${what}. ${DISPATCHED_NOTE}${uiFollowUpHint(panelType, platform)}`;
+}
+
+/**
+ * What to add to an open_resource reply for a page open. A new history row
+ * for the resource confirms that it opened, not where: a resource without
+ * page numbers opens without reaching the page. So the reply says whether
+ * the row records the requested page, and never claims the page otherwise.
+ *
+ * @param confirmation - The outcome from `waitForHistoryVisit`.
+ * @param page - The requested page label.
+ * @param platform - Defaults to the current platform.
+ * @returns A sentence with a leading space, or an empty string.
+ */
+export function pageOpenNote(
+  confirmation: HistoryConfirmation,
+  page: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const check = platform === "win32" ? " get_panel_locations reports the page each panel shows." : "";
+  if (confirmation.status === "confirmed") {
+    const { visit } = confirmation;
+    if (isPageReference(visit.rawReference, page)) {
+      return /\bpage\b/i.test(visit.subtitle ?? "") ? "" : ` Logos's history records it at page ${page}.`;
+    }
+    const recorded = visit.rawReference ? `\`${visit.rawReference}\`` : "no reference";
+    return ` Caution: Logos's history records ${recorded}, not page ${page}, so the resource may not be at that page (for example if it has no page numbers).${check}`;
+  }
+  if (confirmation.status === "unavailable") {
+    return ` Whether Logos reached page ${page} is not confirmed.${check}`;
+  }
+  return "";
 }

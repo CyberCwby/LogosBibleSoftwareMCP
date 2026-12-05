@@ -221,8 +221,11 @@ export interface HistoryVisit {
 
 /** What a Logos link was sent to open, for finding its row in history.db. */
 export type HistoryTarget =
-  /** `resourceId` is omitted when a passage link opens the user's preferred Bible. */
-  | { kind: "resource"; resourceId?: string; reference?: string }
+  /**
+   * `resourceId` is omitted when a passage link opens the user's preferred
+   * Bible. `page` is a page label ("85", "xiv"), used instead of `reference`.
+   */
+  | { kind: "resource"; resourceId?: string; reference?: string; page?: string }
   /** `guideTitle` as passed to open_guide, e.g. "Exegetical Guide". */
   | { kind: "guide"; guideTitle: string; subject?: GuideTarget; /** Bible Word Study only: the lemma Logos records, e.g. "lemma.lbs.el.πίστις". */ lemma?: string }
   | { kind: "factbook"; kbId: string }
