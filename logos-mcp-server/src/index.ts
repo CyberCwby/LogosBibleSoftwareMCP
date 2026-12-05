@@ -1586,7 +1586,9 @@ async function main() {
         harvestedAt: h.cached!.harvestedAt,
       }));
       const fill = notCached > 0
-        ? `${notCached} matching highlight${notCached === 1 ? " is" : "s are"} not cached yet: scroll the Logos Notes panel to them and call read_notes_panel, or run refresh_notes_panel_cache.`
+        ? needle
+          ? `${notCached} highlight${notCached === 1 ? " is" : "s are"} not cached yet, so ${notCached === 1 ? "its" : "their"} text could not be searched: scroll`
+          : `${notCached} matching highlight${notCached === 1 ? " is" : "s are"} not cached yet: scroll the Logos Notes panel to them and call read_notes_panel, or run refresh_notes_panel_cache.`
         : null;
       if (format === "json") return json({ highlights: results, matched: matching.length, notCached });
       if (results.length === 0) {

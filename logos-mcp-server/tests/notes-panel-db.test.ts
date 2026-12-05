@@ -129,6 +129,12 @@ describe("get_highlight_text through the server", () => {
     expect(text).not.toContain("Deleted since.");
   });
 
+  it("with a query, says uncached highlights could not be searched rather than that they match", async () => {
+    const { text } = await callTool(client, "get_highlight_text", { resource_id: "LLS:QSTHSTRCLXPLRTN", query: "dust" });
+    expect(text).toContain("1 highlight is not cached yet, so its text could not be searched");
+    expect(text).not.toContain("matching highlight is not cached");
+  });
+
   it("filters by query and returns JSON", async () => {
     const { text } = await callTool(client, "get_highlight_text", { query: "dust", format: "json" });
     const data = JSON.parse(text);
