@@ -1,149 +1,208 @@
-import { existsSync, readdirSync } from "fs";
-import { homedir, platform } from "os";
-import { join } from "path";
+import { homedir } from "os";
+import { join, dirname } from "path";
+import { existsSync, readdirSync, statSync } from "fs";
+import { fileURLToPath } from "url";
+
+// Load .env for development (Node 20.12+; real env vars take precedence).
+// MCP clients launch the server from an arbitrary cwd, so try the working
+// directory, then the package root, then the repo root (where the README
+// documents .env). First file found wins.
+const PACKAGE_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+for (const envPath of [
+  join(process.cwd(), ".env"),
+  join(PACKAGE_ROOT, ".env"),
+  join(PACKAGE_ROOT, "..", ".env"),
+]) {
+  try {
+    process.loadEnvFile(envPath);
+    break;
+  } catch {
+    // File absent or Node predates loadEnvFile — keep trying; env may
+    // legitimately come from the MCP client config instead.
+  }
+}
 
 // ─── Logos Data Paths ────────────────────────────────────────────────────────
 
-function getLogosBaseDir(subdir: "Documents" | "Data"): string {
-  let base: string;
-  if (platform() === "win32") {
-    const localAppData =
-      process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
-    base = join(localAppData, "Logos", subdir);
-  } else {
-    base = join(homedir(), "Library", "Application Support", "Logos4", subdir);
-  }
+const IS_WINDOWS = process.platform === "win32";
 
-  return base;
+// Verbum (the Catholic edition of Logos) ships the same engine and data
+// layout under its own root directory. Prefer Logos when installed, else
+// fall back to Verbum; a missing root falls through to the Logos default
+// so error messages keep pointing at the expected location.
+function detectLogosRoot(): string {
+  const candidates = IS_WINDOWS
+    ? ["Logos", "Verbum"].map((app) =>
+        join(
+          process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"),
+          app
+        )
+      )
+    : ["Logos4", "Verbum"].map((app) =>
+        join(homedir(), "Library", "Application Support", app)
+      );
+  return candidates.find((p) => existsSync(p)) ?? candidates[0];
 }
 
-/**
- * Resolve the platform-specific Logos base directory for Documents or Data,
- * then auto-discover the user-specific hash folder inside it.
- *
- *   macOS:   ~/Library/Application Support/Logos4/{subdir}/{hash}
- *   Windows: %LOCALAPPDATA%\Logos\{subdir}\{hash}
- */
-function resolveLogosDir(
-  subdir: "Documents" | "Data",
-  validationPath: string,
-  envVarName: "LOGOS_DATA_DIR" | "LOGOS_CATALOG_DIR"
-): string {
-  const base = getLogosBaseDir(subdir);
+const LOGOS_ROOT = detectLogosRoot();
+const FALLBACK_PROFILE_ID = "a3wo155q.w14";
 
-  let entries;
+interface ProfileDir {
+  name: string;
+  mtimeMs: number;
+}
+
+function listProfiles(parent: string, suffix?: string): ProfileDir[] {
   try {
-    entries = readdirSync(base, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory());
+    return readdirSync(parent, { withFileTypes: true })
+      .filter(
+        (d) =>
+          d.isDirectory() && (suffix === undefined || d.name.endsWith(suffix))
+      )
+      .map((d) => {
+        const fullPath = join(parent, d.name);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = statSync(fullPath).mtimeMs;
+        } catch {
+          // Ignore stat failures and keep deterministic ordering.
+        }
+        return { name: d.name, mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
   } catch {
-    throw new Error(
-      `Logos data folder not found at ${base}. ` +
-      `Is Logos Bible Software installed on this machine? ` +
-      `If it lives elsewhere, set ${envVarName} to the correct path.`
-    );
+    return [];
   }
-
-  if (entries.length === 0) {
-    throw new Error(
-      `No Logos user folders found in ${base}. Set ${envVarName} to the correct path.`
-    );
-  }
-
-  if (entries.length === 1) {
-    return join(base, entries[0].name);
-  }
-
-  const matches = entries.filter((entry) =>
-    existsSync(join(base, entry.name, validationPath))
-  );
-
-  if (matches.length === 1) {
-    return join(base, matches[0].name);
-  }
-
-  throw new Error(
-    `Could not uniquely determine the Logos ${subdir} folder in ${base}. ` +
-    `Set ${envVarName} to the correct path.`
-  );
 }
 
-// Path resolution is lazy so the server can start (and Biblia-backed tools can
-// run) on machines without Logos desktop data. Resolution errors surface
-// per-tool when a database is first accessed.
-
-let cachedDataDir: string | undefined;
-let cachedCatalogDir: string | undefined;
-
-export function getLogosDataDir(): string {
-  if (cachedDataDir === undefined) {
-    cachedDataDir =
-      process.env.LOGOS_DATA_DIR ??
-      resolveLogosDir("Documents", join("VisualMarkup", "visualmarkup.db"), "LOGOS_DATA_DIR");
+// A Data/<id> dir is only useful if it actually contains the library catalog.
+function hasCatalogMarker(profileName: string): boolean {
+  try {
+    return existsSync(
+      join(LOGOS_ROOT, "Data", profileName, "LibraryCatalog", "catalog.db")
+    );
+  } catch {
+    return false;
   }
-  return cachedDataDir;
 }
+
+function detectProfileId(): string {
+  let documents = listProfiles(join(LOGOS_ROOT, "Documents"), ".w14");
+  let data = listProfiles(join(LOGOS_ROOT, "Data"), ".w14");
+
+  // Windows installs may not use the ".w14" suffix — when no matching dirs
+  // exist at all, relax the filter to any directory.
+  if (documents.length === 0 && data.length === 0) {
+    documents = listProfiles(join(LOGOS_ROOT, "Documents"));
+    data = listProfiles(join(LOGOS_ROOT, "Data"));
+  }
+
+  if (documents.length === 0 && data.length === 0) {
+    return FALLBACK_PROFILE_ID;
+  }
+
+  // 1) Prefer a Data/<id> dir that actually contains LibraryCatalog/catalog.db
+  const withMarker = data.filter((p) => hasCatalogMarker(p.name));
+  if (withMarker.length > 0) {
+    return withMarker[0].name;
+  }
+
+  // 2) Paired Documents/Data dirs
+  const dataByName = new Set(data.map((p) => p.name));
+  const paired = documents.filter((p) => dataByName.has(p.name));
+  if (paired.length > 0) {
+    return paired[0].name;
+  }
+
+  // 3) Newest-mtime dir
+  return documents[0]?.name ?? data[0]?.name ?? FALLBACK_PROFILE_ID;
+}
+
+const PROFILE_ID = detectProfileId();
+
+const LOGOS_BASE = join(LOGOS_ROOT, "Documents", PROFILE_ID);
+
+export const LOGOS_DATA_DIR =
+  process.env.LOGOS_DATA_DIR ?? LOGOS_BASE;
 
 // Catalog DB lives under Data/ (not Documents/)
-export function getLogosCatalogDir(): string {
-  if (cachedCatalogDir === undefined) {
-    cachedCatalogDir =
-      process.env.LOGOS_CATALOG_DIR ??
-      resolveLogosDir("Data", join("LibraryCatalog", "catalog.db"), "LOGOS_CATALOG_DIR");
-  }
-  return cachedCatalogDir;
-}
+const LOGOS_CATALOG_BASE = join(LOGOS_ROOT, "Data", PROFILE_ID);
 
-export interface DbPaths {
-  visualMarkup: string;
-  favorites: string;
-  workflows: string;
-  readingLists: string;
-  shortcuts: string;
-  guides: string;
-  notes: string;
-  clippings: string;
-  passageLists: string;
-}
+export const LOGOS_CATALOG_DIR =
+  process.env.LOGOS_CATALOG_DIR ?? LOGOS_CATALOG_BASE;
 
-// Documents-based databases and the catalog database resolve independently so
-// a missing catalog folder does not break notes/highlights tools (and vice versa).
+export const DB_PATHS = {
+  visualMarkup: join(LOGOS_DATA_DIR, "VisualMarkup", "visualmarkup.db"),
+  favorites: join(LOGOS_DATA_DIR, "FavoritesManager", "favorites.db"),
+  workflows: join(LOGOS_DATA_DIR, "Workflows", "Workflows.db"),
+  readingLists: join(LOGOS_DATA_DIR, "ReadingLists", "ReadingLists.db"),
+  shortcuts: join(LOGOS_DATA_DIR, "ShortcutsManager", "shortcuts.db"),
+  guides: join(LOGOS_DATA_DIR, "Guides", "guides.db"),
+  notes: join(LOGOS_DATA_DIR, "NotesToolManager", "notestool.db"),
+  clippings: join(LOGOS_DATA_DIR, "Documents", "Clippings", "Clippings.db"),
+  passageLists: join(LOGOS_DATA_DIR, "Documents", "PassageList", "PassageList.db"),
+  sermons: join(LOGOS_DATA_DIR, "Documents", "Sermon", "Sermon.db"),
+  readingPlans: join(LOGOS_DATA_DIR, "Documents", "ReadingPlan", "ReadingPlan.db"),
+  catalog: join(LOGOS_CATALOG_DIR, "LibraryCatalog", "catalog.db"),
+  // Name -> knowledge-base ID lookup (~110 MB; queries touch only small tables).
+  autoComplete: join(LOGOS_CATALOG_DIR, "AutoComplete", "AutoComplete.db"),
+  readingProgress: join(LOGOS_CATALOG_DIR, "ReadingProgressManager", "readingprogressmanager.db"),
+  history: join(LOGOS_CATALOG_DIR, "HistoryManager", "history.db"),
+} as const;
 
-export function getDbPaths(): DbPaths {
-  const dataDir = getLogosDataDir();
-  return {
-    visualMarkup: join(dataDir, "VisualMarkup", "visualmarkup.db"),
-    favorites: join(dataDir, "FavoritesManager", "favorites.db"),
-    workflows: join(dataDir, "Workflows", "Workflows.db"),
-    readingLists: join(dataDir, "ReadingLists", "ReadingLists.db"),
-    shortcuts: join(dataDir, "ShortcutsManager", "shortcuts.db"),
-    guides: join(dataDir, "Guides", "guides.db"),
-    notes: join(dataDir, "NotesToolManager", "notestool.db"),
-    clippings: join(dataDir, "Documents", "Clippings", "Clippings.db"),
-    passageLists: join(dataDir, "Documents", "PassageList", "PassageList.db"),
-  };
-}
-
-export function getCatalogDbPath(): string {
-  return join(getLogosCatalogDir(), "LibraryCatalog", "catalog.db");
-}
+// DB_PATHS entries that only some Logos versions (or a Logos that has run at
+// least once) have. diagnose reports them as not present instead of failing;
+// their tools fall back or answer "not available". visualMarkup is absent on
+// Logos 54 (highlights moved to notestool.db); AutoComplete.db is built on
+// first run.
+export const OPTIONAL_DB_NAMES: ReadonlySet<string> = new Set(["visualMarkup", "autoComplete", "readingPlans", "readingLists", "readingProgress", "history", "passageLists", "sermons"]);
 
 // ─── Biblia API ──────────────────────────────────────────────────────────────
 
 export const BIBLIA_API_KEY = process.env.BIBLIA_API_KEY ?? "";
 export const BIBLIA_API_BASE = "https://api.biblia.com/v1/bible";
-export const DEFAULT_BIBLE = "LEB";
+// Default Bible for the Biblia-backed text tools. Override with
+// LOGOS_DEFAULT_BIBLE (e.g. RVR60, KJV); see get_available_bibles.
+export const DEFAULT_BIBLE = (process.env.LOGOS_DEFAULT_BIBLE ?? "LEB").toUpperCase();
 
-// ─── Logos launch mode ───────────────────────────────────────────────────────
-// "desktop": always target the installed Logos app (error when it isn't running)
-// "web":     always open the Logos web app (app.logos.com / ref.ly) in a browser
-// "auto":    desktop when Logos is running, web app otherwise (default)
+// ─── Screenshot Capture ─────────────────────────────────────────────────────
 
+// Private per-user cache dir (not world-writable /tmp) so a local attacker
+// can't pre-plant a malicious binary or symlink at a predictable path.
+export const HELPER_CACHE_DIR = IS_WINDOWS
+  ? join(
+      process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"),
+      "logos-mcp",
+      "cache"
+    )
+  : join(homedir(), "Library", "Caches", "logos-mcp");
+export const WINDOW_HELPER_BIN = join(HELPER_CACHE_DIR, "logos-window-helper");
+export const WINDOW_HELPER_SRC = join(HELPER_CACHE_DIR, "logos-window-helper.m");
+export const WINDOWS_CAPTURE_HELPER = join(HELPER_CACHE_DIR, "capture-logos-window.ps1");
+export const DISPATCH_HELPER = join(HELPER_CACHE_DIR, "dispatch-logos-url.ps1");
+export const SCREENSHOT_TEMP_DIR = HELPER_CACHE_DIR;
+export const DEFAULT_CAPTURE_WAIT_MS = 4000;
+export const MAX_CAPTURE_WAIT_MS = 15000;
+
+// ─── Behavior Toggles ────────────────────────────────────────────────────────
+
+// Windows only: Logos/Verbum brings itself to the foreground on every URL
+// dispatch. By default the server hands focus back to the window the user
+// was working in; set LOGOS_RESTORE_FOCUS=false to keep the stock behavior
+// where Logos stays in the foreground.
+export const RESTORE_FOCUS = !["false", "0", "no", "off"].includes(
+  (process.env.LOGOS_RESTORE_FOCUS ?? "true").trim().toLowerCase()
+);
+
+// Where the UI tools open things: "auto" (default) uses the desktop app when
+// Logos is running and otherwise the Logos web app in the default browser;
+// "desktop" never uses the web app; "web" always does.
 export type LogosMode = "auto" | "desktop" | "web";
 
 function resolveLogosMode(): LogosMode {
   const raw = (process.env.LOGOS_MODE ?? "auto").trim().toLowerCase();
-  if (raw === "desktop" || raw === "web" || raw === "auto") return raw;
-  console.warn(`Ignoring invalid LOGOS_MODE "${process.env.LOGOS_MODE}" (expected auto, desktop, or web).`);
+  if (raw === "auto" || raw === "desktop" || raw === "web") return raw;
+  console.error(`Ignoring invalid LOGOS_MODE "${process.env.LOGOS_MODE}" (expected auto, desktop or web).`);
   return "auto";
 }
 
@@ -152,4 +211,4 @@ export const LOGOS_MODE: LogosMode = resolveLogosMode();
 // ─── Server Info ─────────────────────────────────────────────────────────────
 
 export const SERVER_NAME = "logos-bible";
-export const SERVER_VERSION = "1.2.0";
+export const SERVER_VERSION = "1.1.0";

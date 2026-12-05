@@ -1,236 +1,135 @@
 import { execFile } from "child_process";
-import { platform } from "os";
 import { promisify } from "util";
-import { LOGOS_MODE } from "../config.js";
-import { toLogosUrlRef } from "./reference-parser.js";
+import { mkdirSync, writeFileSync } from "fs";
+import { HELPER_CACHE_DIR, DISPATCH_HELPER, RESTORE_FOCUS } from "../config.js";
 import type { LogosCommandResult } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
-const WEB_APP_BASE = "https://app.logos.com";
+// Launching and "is Logos running" checks only; links are built in
+// logos-urls.ts.
 
-function launcherForCurrentPlatform(): string {
-  switch (platform()) {
-    case "win32": return "rundll32.exe";
-    case "darwin": return "open";
-    default: return "xdg-open";
+// On Windows, Logos/Verbum brings itself to the foreground whenever its URL
+// protocol is invoked, yanking focus from whatever the user is doing. This
+// helper dispatches the URL, waits for that self-activation to settle, and
+// then hands focus back to the window that had it. Trade-off: the app still
+// flashes briefly, and keystrokes typed in that sub-second window could land
+// in Logos.
+const PS_DISPATCH_SOURCE = `
+param([Parameter(Mandatory=$true)][string]$Url)
+$ErrorActionPreference = "Stop"
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class LogosMcpFocus {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+"@
+$before = [LogosMcpFocus]::GetForegroundWindow()
+$beforePid = 0
+[void][LogosMcpFocus]::GetWindowThreadProcessId($before, [ref]$beforePid)
+$beforeName = ""
+try { $beforeName = (Get-Process -Id $beforePid -ErrorAction Stop).ProcessName } catch {}
+Start-Process $Url
+# When the user was already in Logos/Verbum (or nothing had focus), leave
+# focus alone.
+if ($before -ne [IntPtr]::Zero -and $beforeName -notmatch "^(Logos|Verbum)$") {
+  Start-Sleep -Milliseconds 700  # restoring before self-activation settles gets overridden
+  for ($i = 0; $i -lt 5; $i++) {
+    if ([LogosMcpFocus]::GetForegroundWindow() -ne $before) {
+      # An Alt-key tap lifts the SetForegroundWindow restriction that
+      # normally stops background processes from re-assigning focus.
+      [LogosMcpFocus]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+      [void][LogosMcpFocus]::SetForegroundWindow($before)
+      [LogosMcpFocus]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    }
+    Start-Sleep -Milliseconds 200
+    if ([LogosMcpFocus]::GetForegroundWindow() -eq $before) { break }
   }
 }
+exit 0
+`;
 
-// The Logos desktop app only exists on Windows and macOS; elsewhere the web
-// app is the only possible target.
-function desktopIsPossible(): boolean {
-  return platform() === "win32" || platform() === "darwin";
-}
-
-// On macOS, `open` exits non-zero for an unregistered URL scheme, so a zero
-// exit genuinely confirms the launch. On Windows, rundll32's
-// FileProtocolHandler is fire-and-forget: it exits 0 even when the logos4:
-// protocol handler is broken or unregistered, so a "successful" desktop
-// launch cannot be verified there (and a broken handler will not trip the
-// auto-mode web fallback, which only engages on launcher failure).
-function desktopLaunchIsVerifiable(): boolean {
-  return platform() !== "win32";
-}
-
-const UNVERIFIED_DESKTOP_LAUNCH_NOTE =
-  "Note: Windows reports protocol launches as successful even when the Logos protocol handler is broken, so this launch could not be verified. If nothing appeared in Logos, the logos4:/logosres: handler may be unregistered — reinstall/repair Logos or set LOGOS_MODE=web to use the Logos web app instead.";
-
-function desktopResult(
-  attempt: { success: boolean; error?: string },
-  desktopUrl: string,
-  launcher: string,
-): LogosCommandResult {
-  const verified = attempt.success ? desktopLaunchIsVerifiable() : undefined;
-  return {
-    success: attempt.success,
-    command: desktopUrl,
-    launcher,
-    target: "desktop",
-    verified,
-    note: verified === false ? UNVERIFIED_DESKTOP_LAUNCH_NOTE : undefined,
-    error: attempt.error,
-  };
-}
-
-async function launchUrl(url: string): Promise<{ success: boolean; error?: string }> {
+export async function openUrl(url: string): Promise<LogosCommandResult> {
   try {
-    if (platform() === "win32") {
-      // Use the registered protocol handler directly so URLs with '&' are not parsed by cmd.exe.
-      await execFileAsync("rundll32.exe", ["url.dll,FileProtocolHandler", url], {
-        windowsHide: true,
-      });
-    } else if (platform() === "darwin") {
+    if (process.platform === "win32") {
+      let dispatched = false;
+      if (RESTORE_FOCUS) {
+        try {
+          // Rewritten on every dispatch (tiny file) so a stale cached copy
+          // can never outlive a server upgrade.
+          mkdirSync(HELPER_CACHE_DIR, { recursive: true, mode: 0o700 });
+          writeFileSync(DISPATCH_HELPER, PS_DISPATCH_SOURCE);
+          await execFileAsync("powershell.exe", [
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy", "Bypass",
+            "-File", DISPATCH_HELPER,
+            "-Url", url,
+          ]);
+          dispatched = true;
+        } catch {
+          // PowerShell unavailable or helper failed — fall through and
+          // dispatch without focus restore.
+        }
+      }
+      if (!dispatched) {
+        // rundll32 takes the URL as one argument, avoiding cmd.exe mangling
+        // the `&` in query strings that `start` would require escaping for.
+        await execFileAsync("rundll32", ["url.dll,FileProtocolHandler", url]);
+      }
+    } else if (process.platform === "darwin") {
       await execFileAsync("open", [url]);
     } else {
+      // No desktop Logos outside Windows and macOS; this opens web-app links.
       await execFileAsync("xdg-open", [url]);
     }
-    return { success: true };
+    return { success: true, command: url };
   } catch (err) {
-    return { success: false, error: err instanceof Error ? err.message : String(err) };
+    const msg = err instanceof Error ? err.message : String(err);
+    return { success: false, command: url, error: msg };
   }
 }
 
-interface LaunchTarget {
-  desktopUrl: string;
-  webUrl: string;
-  /** Caveat surfaced to the caller when the web app cannot deep-link precisely. */
-  webNote?: string;
+// Build a link and hand it to the OS. A builder error (e.g. an unparseable
+// reference) comes back as a failed result, the same as a launch failure.
+export async function launchLogosUrl(build: () => string): Promise<LogosCommandResult> {
+  let url: string;
+  try {
+    url = build();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { success: false, command: "", error: msg };
+  }
+  return openUrl(url);
 }
 
-/**
- * Open a Logos target according to LOGOS_MODE:
- *  - "desktop": require the installed app (error when it is not running)
- *  - "web":     always open the Logos web app in the default browser
- *  - "auto":    desktop when Logos is running; otherwise fall back to the web app
- */
-async function openInLogos(target: LaunchTarget): Promise<LogosCommandResult> {
-  const launcher = launcherForCurrentPlatform();
-
-  if (LOGOS_MODE !== "web") {
-    const running = desktopIsPossible() ? await isLogosRunning() : false;
-
-    if (LOGOS_MODE === "desktop") {
-      if (running === false) {
-        return {
-          success: false,
-          command: target.desktopUrl,
-          launcher,
-          target: "desktop",
-          error: "Logos does not appear to be running. Start Logos Bible Software and try again, or set LOGOS_MODE=auto to fall back to the Logos web app.",
-        };
+export async function isLogosRunning(): Promise<boolean> {
+  try {
+    if (process.platform === "win32") {
+      // Verbum is Logos's Catholic edition — same data layout and URL
+      // schemes, but the process is Verbum.exe.
+      for (const image of ["Logos.exe", "Verbum.exe"]) {
+        const { stdout } = await execFileAsync("tasklist", [
+          "/FI",
+          `IMAGENAME eq ${image}`,
+          "/NH",
+        ]);
+        if (stdout.toLowerCase().includes(image.toLowerCase())) {
+          return true;
+        }
       }
-      const attempt = await launchUrl(target.desktopUrl);
-      return desktopResult(attempt, target.desktopUrl, launcher);
+      return false;
     }
-
-    // auto: try the desktop app unless we know it is not running
-    if (running !== false) {
-      const attempt = await launchUrl(target.desktopUrl);
-      if (attempt.success) {
-        return desktopResult(attempt, target.desktopUrl, launcher);
-      }
-      // Protocol launch failed (e.g., logos4: not registered) — fall back to the web app.
-    }
-  }
-
-  const webAttempt = await launchUrl(target.webUrl);
-  return {
-    success: webAttempt.success,
-    command: target.webUrl,
-    launcher,
-    target: "web",
-    note: webAttempt.success ? target.webNote : undefined,
-    error: webAttempt.error,
-  };
-}
-
-/**
- * Navigates to a Bible passage in Logos (desktop) or via ref.ly (web).
- */
-export async function navigateToPassage(reference: string): Promise<LogosCommandResult> {
-  try {
-    const logosRef = toLogosUrlRef(reference);
-    return openInLogos({
-      desktopUrl: `logos4:///Bible/${logosRef}`,
-      webUrl: `https://ref.ly/${logosRef}`,
-    });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return { success: false, command: `logos4:///Bible/...`, launcher: launcherForCurrentPlatform(), error: msg };
-  }
-}
-
-export async function openWordStudy(word: string): Promise<LogosCommandResult> {
-  const encoded = encodeURIComponent(word);
-  return openInLogos({
-    desktopUrl: `logos4:///WordStudy?word=${encoded}`,
-    webUrl: `${WEB_APP_BASE}/guides?t=${encodeURIComponent("Bible Word Study")}&word=${encoded}`,
-    webNote: `If the web app did not open the word study directly, choose "Bible Word Study" in Guides and enter "${word}".`,
-  });
-}
-
-export async function openFactbook(topic: string): Promise<LogosCommandResult> {
-  const encoded = encodeURIComponent(topic);
-  return openInLogos({
-    desktopUrl: `logos4:///Factbook?ref=${encoded}`,
-    webUrl: `${WEB_APP_BASE}/factbook?q=${encoded}`,
-    webNote: `If the web app did not open the entry directly, search Factbook for "${topic}".`,
-  });
-}
-
-/**
- * Opens a resource in Logos with an optional reference.
- * The reference should be in Logos milestone format (e.g., 'bible.24.1.1', 'page.271').
- * Use getResourceReferenceInfo() to discover valid reference types for a given resource.
- */
-export async function openResource(
-  resourceId: string,
-  reference?: string
-): Promise<LogosCommandResult> {
-  try {
-    const encodedId = encodeURIComponent(resourceId);
-    const refSuffix = reference ? `;ref=${encodeURIComponent(reference)}` : "";
-    // ref.ly resource links use the id without the "LLS:" prefix, lowercased.
-    const webId = encodeURIComponent(resourceId.replace(/^LLS:/i, "").toLowerCase());
-    return openInLogos({
-      desktopUrl: `logosres:${encodedId}${refSuffix}`,
-      webUrl: `https://ref.ly/logosres/${webId}${refSuffix}`,
-      webNote: "Web access to a resource requires it to be in your Logos library and readable in the web app.",
-    });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return { success: false, command: `logosres:${resourceId}`, launcher: launcherForCurrentPlatform(), error: msg };
-  }
-}
-
-export async function openGuide(
-  guideType: string,
-  reference: string
-): Promise<LogosCommandResult> {
-  try {
-    const logosRef = toLogosUrlRef(reference);
-    const template = encodeURIComponent(guideType);
-    return openInLogos({
-      desktopUrl: `logos4:///Guide?t=${template}&ref=bible.${logosRef}`,
-      webUrl: `${WEB_APP_BASE}/guides?t=${template}&ref=bible.${logosRef}`,
-      webNote: `If the web app did not open the guide directly, choose "${guideType}" in Guides and enter ${reference}.`,
-    });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    return { success: false, command: "", launcher: launcherForCurrentPlatform(), error: msg };
-  }
-}
-
-export async function searchAll(query: string): Promise<LogosCommandResult> {
-  const encoded = encodeURIComponent(query);
-  return openInLogos({
-    desktopUrl: `logos4:///Search?kind=AllSearch&syntax=v2&q=${encoded}`,
-    webUrl: `${WEB_APP_BASE}/search?q=${encoded}`,
-  });
-}
-
-/**
- * Detect whether the Logos desktop app is running. Returns null when the
- * check itself is unavailable (unsupported platform or process-listing
- * failure) so callers don't refuse to launch on an inconclusive answer.
- */
-export async function isLogosRunning(): Promise<boolean | null> {
-  try {
-    if (platform() === "win32") {
-      const { stdout } = await execFileAsync("tasklist", [
-        "/FI", "IMAGENAME eq Logos.exe", "/NH",
-      ]);
-      return stdout.toLowerCase().includes("logos.exe");
-    } else if (platform() === "darwin") {
-      const { stdout } = await execFileAsync("osascript", [
-        "-e",
-        'tell application "System Events" to (name of processes) contains "Logos"',
-      ]);
-      return stdout.trim() === "true";
-    }
-    return null;
+    const { stdout } = await execFileAsync("osascript", [
+      "-e",
+      'tell application "System Events" to (name of processes) contains "Logos" or (name of processes) contains "Verbum"',
+    ]);
+    return stdout.trim() === "true";
   } catch {
-    return null;
+    return false;
   }
 }

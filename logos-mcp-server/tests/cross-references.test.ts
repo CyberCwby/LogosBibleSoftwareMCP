@@ -80,3 +80,16 @@ describe("isCrossReferenceDataAvailable", () => {
     expect(isCrossReferenceDataAvailable(join(fixtureDir, "nope.tsv.gz"))).toBe(false);
   });
 });
+
+describe("findCrossReferences book numbering", () => {
+  it("maps the dataset's 1-66 numbering onto Logos's book names", () => {
+    // 45 = Romans, 50 = Philippians in the dataset (Logos numbers them 66 and 71).
+    expect(findCrossReferences("Romans 8:28", { dataPath, limit: 1 })).toEqual([
+      { reference: "Philippians 1:6", votes: 70 },
+    ]);
+  });
+
+  it("returns nothing for a deuterocanonical passage the dataset does not cover", () => {
+    expect(findCrossReferences("Tobit 1:1", { dataPath })).toEqual([]);
+  });
+});
