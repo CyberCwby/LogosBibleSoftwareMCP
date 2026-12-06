@@ -96,6 +96,15 @@ describe("parseAutomationOutput", () => {
     expect(parseAutomationOutput(output)).toEqual({ success: true, tabName: "ESV", pages: ["QQ=="] });
   });
 
+  it("decodes a Base64 result line, keeping curly quotes in the tab title", async () => {
+    const { parseAutomationOutput } = await import("../src/services/ui-automation-reader.js");
+    const tabName = "Perseverance in Gratitude: A Socio-Rhetorical Commentary on the Epistle “to the Hebrews”";
+    const json = JSON.stringify({ pages: ["QQ=="], tabName, success: true });
+    const output = ["WARNING: some module noise", Buffer.from(json, "utf-8").toString("base64"), ""].join("\r\n");
+
+    expect(parseAutomationOutput(output)).toEqual({ pages: ["QQ=="], tabName, success: true });
+  });
+
   it("normalizes a single collapsed page back into an array", async () => {
     const { parseAutomationOutput } = await import("../src/services/ui-automation-reader.js");
     const parsed = parseAutomationOutput('{"success":true,"tabName":"ESV","pages":"QQ=="}');
