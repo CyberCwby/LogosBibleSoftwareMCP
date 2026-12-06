@@ -46,7 +46,13 @@ const AUTOMATION_SCRIPT = `param(
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-function Write-Json($obj) { $obj | ConvertTo-Json -Depth 3 -Compress }
+# The result line is the Base64 of the JSON's UTF-8 bytes: PowerShell writes
+# redirected output in the console's legacy code page, which turns curly quotes
+# in a tab title into straight ones and so breaks the JSON.
+function Write-Json($obj) {
+    $json = $obj | ConvertTo-Json -Depth 3 -Compress
+    [Console]::Out.WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json)))
+}
 
 function Get-DocumentText($doc) {
     foreach ($pat in $doc.GetSupportedPatterns()) {
@@ -311,11 +317,16 @@ interface AutomationOutput {
 /**
  * Extract the result JSON from raw PowerShell stdout, tolerating warnings or
  * other noise printed before it (the result is always the last JSON line).
+ * The script prints that line Base64-encoded (see Write-Json); a plain JSON
+ * line is accepted too.
  */
 export function parseAutomationOutput(rawOutput: string): AutomationOutput {
   const lines = rawOutput.split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i].trim();
+    let line = lines[i].trim();
+    if (!line.startsWith("{") && /^[A-Za-z0-9+/]+={0,2}$/.test(line)) {
+      line = Buffer.from(line, "base64").toString("utf-8").trim();
+    }
     if (!line.startsWith("{")) continue;
     try {
       const parsed = JSON.parse(line) as AutomationOutput;
